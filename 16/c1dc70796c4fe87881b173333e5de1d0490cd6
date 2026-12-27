@@ -1,0 +1,27 @@
+packages/benchmark/src/browser-profile.js
+  s_bc1436eccf6f4a::t_41b965e261378c 1,3,10-14,25-27,30-42,44-55,57-80,82-83,86-132
+packages/core/test/gpu.test.js
+  s_bc1436eccf6f4a::t_4546a629aa4384 10,15,49,53-54,69,72,99-106
+packages/core/test/scheduler.test.js
+  s_bc1436eccf6f4a::t_ea530fdcbaabf5 5,8-35,39-42,44,48-51,54,57,62-67,76-84,86-91,109-113,130,133-134
+packages/core/test/shader.test.js
+  s_bc1436eccf6f4a::t_2962e715151586 6-7,11-12,27-51
+packages/core/test/tree.test.js
+  s_bc1436eccf6f4a::t_783d893250d180 4,6,39-52,55-88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "16c1dc70796c4fe87881b173333e5de1d0490cd6",
+  "prompts": {},
+  "sessions": {
+    "s_bc1436eccf6f4a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "91c6409e-f2be-4572-bd18-b8c138972483",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Khushal Bhardwaj <khushalbhardwaj0111@gmail.com>"
+    }
+  }
+}
