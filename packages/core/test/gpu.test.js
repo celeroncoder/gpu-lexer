@@ -7,12 +7,12 @@ import { createInspectableRuntime as createRuntime } from "../src/inspect.js";
 import { preparePromotedWeights } from "../src/weights.js";
 import { runtimeTensorLayout } from "../src/model-layout.js";
 import { promotedModel } from "../src/model.generated.js";
-import { HIDDEN_SIZE, MATRIX_WEIGHTS, WEIGHT_RANGES, WEIGHTS } from "../src/model.runtime.generated.js";
+import { EMBEDDING_WEIGHTS, HIDDEN_SIZE, MATRIX_WEIGHTS, WEIGHT_RANGES, WEIGHTS } from "../src/model.runtime.generated.js";
 import { runtimeTreeFeatureLayout, treeFeatureLayout } from "../src/tree-features.js";
 
 test("the runtime fails clearly when WebGPU is unavailable", async () => {
   const runner = createRuntime({ gpu: null });
-  await assert.rejects(runner.run(new Uint32Array(6)), /WebGPU unavailable/);
+  await assert.rejects(runner.run(["x"], () => {}), /WebGPU unavailable/);
 });
 
 test("grow-only buffers are reused until capacity is exceeded", () => {
@@ -46,12 +46,12 @@ test("device initialization opts into supported buffer limits", async () => {
   assert.deepEqual(requested.requiredLimits, limits);
 });
 
-test("buffers track used bytes and respect the device maximum", () => {
+test("buffers grow in steps and respect the device maximum", () => {
   const device = { limits: { maxBufferSize: 400 }, createBuffer({ size }) { return { size, destroy() {} }; } };
   const runner = createRuntime({ device, shader: "" });
   runner.ensureBuffer(BUFFER_FEATURES, 300, 1);
-  assert.equal(runner.buffers[BUFFER_FEATURES][1], 300);
-  assert.equal(runner.buffers[BUFFER_FEATURES][2], 300);
+  assert.equal(runner.buffers[BUFFER_FEATURES].size, 300);
+  assert.throws(() => runner.ensureBuffer(BUFFER_FEATURES, 401, 1), /WebGPU buffer limit/);
 });
 
 test("mapped readback views are limited without copying capacity", () => {
@@ -66,10 +66,10 @@ test("the promoted positional weights expand to finite runtime values", () => {
   const tensors = runtimeTensorLayout(promotedModel);
   assert.equal(HIDDEN_SIZE, TREE_HIDDEN_SIZE);
   assert.equal(tensors.reduce((total, { length }) => total + length, 0), 50_681);
-  assert.equal(matrices.length, MATRIX_WEIGHTS);
+  assert.equal(matrices.length, MATRIX_WEIGHTS + EMBEDDING_WEIGHTS / 2);
   assert.equal(vectors.every(Number.isFinite), true);
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  const expectedMatrices = new Float32Array(matrices.length);
+  const expectedMatrices = new Float32Array(MATRIX_WEIGHTS + EMBEDDING_WEIGHTS);
   const expectedVectors = new Float32Array(vectors.length);
   for (const tensor of tensors) {
     const values = [];
@@ -96,7 +96,14 @@ test("the promoted positional weights expand to finite runtime values", () => {
   assert.equal(tensors[0].name, "classifierInput");
   // Matrices start on a 4 by 4 tile, and vectors on a vec4.
   assert.deepEqual(tensors.filter(({ matrix, offset }) => offset % (matrix ? 16 : 4)).map(({ name }) => name), []);
-  assert.deepEqual(Float32Array.from(matrices, halfToFloat), expectedMatrices);
+  // The embeddings come last, as bytes that are sixteen too high.
+  assert.equal(tensors.findLast(({ matrix }) => matrix).name, "featureEmbedding");
+  const embeddings = new Uint8Array(matrices.buffer, MATRIX_WEIGHTS * 2);
+  assert.ok(embeddings.every((value) => value < 32));
+  assert.deepEqual(
+    Float32Array.of(...matrices.subarray(0, MATRIX_WEIGHTS).values().map(halfToFloat), ...embeddings.values().map((value) => value - 16)),
+    expectedMatrices,
+  );
   assert.deepEqual(vectors, expectedVectors);
   assert.equal(tensors.some(({ name }) => name === "neighborScale"), false);
   const scales = tensors.filter(({ matrix }) => !matrix).map(({ scale }) => scale);

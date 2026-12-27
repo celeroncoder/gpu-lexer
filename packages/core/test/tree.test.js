@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createTreeLayout } from "../src/gpu.js";
+import { encodeSource } from "../src/gpu.js";
 import { prepareTreeSource, releaseTreePrepared } from "../src/prepare-tree.js";
+import { spansFromRanges, spansFromStarts } from "../src/spans.js";
 import {
   runtimeTreeFeatureLayout, treeFeatureLayout, unreachableTreeFeatureRows,
 } from "../src/tree-features.js";
@@ -35,42 +36,56 @@ test("non-ASCII spelling is normalized without changing source ranges", () => {
   }
 });
 
-test("tree layout preserves request boundaries without semantic segmentation", () => {
-  const layout = createTreeLayout(new Uint32Array(310 * 2), Uint32Array.of(0, 300, 300, 10));
-  const [, , streams, blocks, count, treeNodes] = layout;
-  assert.equal(count, 11);
-  assert.equal(treeNodes, 32);
-  assert.deepEqual([...streams], [0, 300, 0, 10, 0, 16, 300, 10, 10, 1, 31, 1]);
-  const [all, none] = [0xffff_ffff, 0xffff_ffff];
-  assert.deepEqual([...blocks.slice(0, 21)],
-    [0, 32, 0, 0, all, none, 32, 32, 32, 0, 1, all, 31, 64, 64, 32, 0, 2, all, 63, 96]);
-  assert.deepEqual([...blocks.slice(-14)], [288, 12, 0, 9, 0xfff, 287, none, 300, 10, 1, 0, 0x3ff, none, none]);
+test("sources reach the GPU as one byte for each code unit", () => {
+  const encoder = new TextEncoder();
+  const encode = (source) => {
+    const bytes = new Uint8Array(source.length);
+    encodeSource(encoder, source, bytes);
+    return String.fromCharCode(...bytes);
+  };
+  const ascii = String.fromCharCode(...new Uint8Array(128).keys());
+  assert.equal(encode(ascii), ascii);
+  assert.equal(encode("caf\u00e9 = \u6f22\u5b57;"), "caf_ = __;");
+  // A pair of surrogates is two code units, and a lone one is still one.
+  assert.equal(encode("a\u{1f600}b\ud800c\udc00"), "a__b_c_");
+  // UTF-8 may fill the bytes before the source ends.
+  assert.equal(encode("\u00e9\u00e9ab"), "__ab");
 });
 
-test("blocks know their styled parts and the nearest ones outside, within their request", () => {
-  // Two requests of 100 and 40 parts, all whitespace but for a few words and symbols.
-  const features = new Uint32Array(140 * 2);
-  for (let part = 0; part < 140; part++) features[part * 2] = 1 + part % 2;
-  const styled = [3, 31, 64, 99, 100, 139];
-  for (const part of styled) features[part * 2] = part % 2 * 3;
-  const streams = Uint32Array.of(0, 100, 100, 40);
-  const layout = createTreeLayout(features, streams);
-  const blocks = layout[3];
-  const none = 0xffff_ffff;
-  const facts = Array.from({ length: layout[4] }, (_, block) => [...blocks.slice(block * 7 + 4, block * 7 + 7)]);
-  assert.deepEqual(facts, [
-    [(1 << 3 | 1 << 31) >>> 0, none, 64],
-    [0, 31, 64],
-    [1, 31, 99],
-    [1 << 3, 64, none],
-    [1, none, 139],
-    [1 << 7, 100, none],
-  ]);
-  // Reusing a layout's storage must not keep anything of its previous features.
-  const reused = createTreeLayout(new Uint32Array(140 * 2).fill(1), streams, layout);
-  assert.equal(reused[1], layout[1]);
-  for (let block = 0; block < reused[4]; block++) {
-    assert.deepEqual([...reused[3].slice(block * 7 + 4, block * 7 + 7)], [0, none, none]);
+test("spans from part starts match spans from ranges, whole or in chunks", () => {
+  const sources = ["let total = 10 + 20;\r\n", "x", `${" ".repeat(90)}a${"+".repeat(70)}b`, "word ".repeat(60)];
+  const blockParts = 32;
+  const streams = [];
+  const bits = [];
+  const ranges = [];
+  let units = 0;
+  let blocks = 0;
+  for (const source of sources) {
+    const prepared = prepareTreeSource(source);
+    const own = [...prepared[1]];
+    releaseTreePrepared(prepared);
+    streams.push(Uint32Array.of(units, units + source.length, 0, own.length / 2, blocks, Math.ceil(own.length / 64), 0, 0));
+    for (let part = 0; part < own.length; part += 2) bits.push(units + own[part]);
+    ranges.push(Uint32Array.from(own));
+    units += source.length + 32 & -32;
+    blocks += Math.ceil(own.length / 64);
+  }
+  const starts = new Int32Array(units / 32);
+  for (const bit of bits) starts[bit >> 5] |= 1 << bit;
+  // Classes and confidence levels that repeat, so spans cross blocks and chunks.
+  const labels = Uint8Array.from({ length: blocks * blockParts }, (_, part) => (part >> 3) % 9 | (part % 7 + 9) << 4);
+  for (const [index, stream] of streams.entries()) {
+    const own = labels.slice(stream[4] * blockParts, (stream[4] + stream[5]) * blockParts);
+    const expected = spansFromRanges(ranges[index], new Uint32Array(own.buffer));
+    assert.equal(expected.at(-1).end, sources[index].length);
+    for (const size of [1, 2, 3, 100]) {
+      let state;
+      for (let from = stream[4]; from < stream[4] + stream[5]; from += size) {
+        const to = Math.min(from + size, stream[4] + stream[5]);
+        state = spansFromStarts(starts, labels.subarray(from * blockParts), stream, from, to, state);
+      }
+      assert.deepEqual(state.spans, expected, `source ${index}, ${size} blocks at a time`);
+    }
   }
 });
 

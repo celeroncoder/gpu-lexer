@@ -16,14 +16,9 @@ export function createInspectableRuntime(options = {}) {
     initialize: runtime.i,
     run: runtime.r,
     ensureBuffer: runtime.e,
-    createTreeBindGroups: runtime.g,
     buffers: runtime.b,
-    scanParams: runtime.p,
     get device() { return runtime.d; },
     get pipelines() { return runtime.c; },
-    get treeBindGroups() { return runtime.q; },
-    set treeBindGroups(value) { runtime.q = value; },
-    get treeLayout() { return runtime.l; },
-    set treeLayout(value) { runtime.l = value; },
+    get bindGroups() { return runtime.q; },
   };
 }

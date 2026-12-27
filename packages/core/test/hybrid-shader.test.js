@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { initialize, validate } from "wgslender";
-import { BUFFER_CONTEXTS, BUFFER_LEAF_STATES, BUFFER_SCRATCH } from "../src/gpu.js";
+import { BUFFER_CONTEXTS, BUFFER_LABELS, BUFFER_LEAF_STATES, BUFFER_READBACK, BUFFER_SCRATCH } from "../src/gpu.js";
 import { createInspectableRuntime as createRuntime } from "../src/inspect.js";
 import { runtimeTensorLayout } from "../src/model-layout.js";
+import { CLASSIFIER_INPUT_BYTES } from "../src/shader.min.generated.js";
 import { createTreeShader } from "../src/tree-shader.js";
 import { promotedModel } from "../src/model.generated.js";
 import { treeInputSize } from "../src/tree-features.js";
 
-const entries = ["local_states", "scan_blocks", "scan_prefixes", "mix_states",
-  "tree_up", "tree_global", "tree_down", "classify"];
+const entries = ["mark", "arrange", "describe", "local_states", "scan_blocks", "scan_prefixes",
+  "mix_states", "tree_global", "tree_down", "classify"];
 
 function fixture(hiddenSize = 32, bits = 6, hybrid = true, featureVersion = 2) {
   const h = hiddenSize;
@@ -76,18 +77,21 @@ test("format9 hybrid WGSL validates within WebGPU's guaranteed limits", async ()
       .map(([, name, type, length]) => [name, length * { "vec4<f32>": 16, "vec2<u32>": 8, u32: 4 }[type]]));
     assert.equal(Object.keys(bytes).length, source.match(/var<workgroup>/g).length);
     const passes = {
-      local_states: ["raw_states"],
-      scan_blocks: ["states", "gates", "targets"],
+      mark: ["part_counts"],
+      local_states: ["local_tree"],
+      scan_blocks: ["states", "local_tree"],
       scan_prefixes: ["scan_keep", "scan_sum"],
-      mix_states: ["states", "gates", "targets", "local_tree"],
-      tree_up: ["local_tree"],
-      tree_down: ["local_tree", "next_level"],
-      classify: ["classifier_parts", "classifier_inputs", "classifier_units", "classifier_scores"],
+      mix_states: ["states", "local_tree"],
+      tree_global: ["states", "local_tree"],
+      tree_down: ["states", "local_tree"],
+      classify: ["classifier_inputs", "classifier_units"],
     };
     for (const [entry, names] of Object.entries(passes)) {
       const total = names.reduce((sum, name) => sum + bytes[name], 0);
       assert.ok(total <= 16_384, `${entry} uses ${total} bytes of workgroup memory`);
     }
+    // Every array is listed above.
+    assert.deepEqual(new Set(Object.values(passes).flat()), new Set(Object.keys(bytes)));
     for (const [, threads] of source.matchAll(/@workgroup_size\((\d+)\)/g)) assert.ok(threads <= 256);
   }
 });
@@ -129,105 +133,150 @@ test("runtime hybrid metadata does not require training-only config", () => {
   assert.doesNotThrow(() => createTreeShader(model));
 });
 
-function fakeDevice() {
+// A device that only records what it is asked to do. It answers the first readback as if arrange() had
+// given each source the number of blocks in blocksOf.
+function fakeDevice(blocksOf) {
   const dispatches = [];
   const bindGroups = [];
-  let computePasses = 0;
-  let code;
+  const modules = [];
+  const params = [];
+  let submissions = 0;
   return {
-    limits: { maxBufferSize: Infinity },
-    dispatches, bindGroups, get code() { return code; }, get computePasses() { return computePasses; },
-    features: new Set(),
-    queue: { writeBuffer() {}, submit() {} },
-    createShaderModule(descriptor) { code = descriptor.code; return {}; },
-    createComputePipelineAsync({ compute: { entryPoint } }) {
+    limits: { maxBufferSize: Infinity }, features: new Set(),
+    dispatches, bindGroups, modules, params, get submissions() { return submissions; },
+    queue: {
+      writeBuffer(buffer, offset, data) {
+        if (data.length % 8 === 0 && buffer.usage & 128) buffer.table = Uint32Array.from(data);
+        if (buffer.usage & 64) params.push([offset, ...data]);
+      },
+      submit() { submissions += 1; },
+    },
+    createShaderModule({ code }) { modules.push(code); return {}; },
+    async createComputePipelineAsync({ compute: { entryPoint } }) {
       return { entryPoint, getBindGroupLayout() { return entryPoint; } };
     },
-    createBuffer({ size }) {
-      return { size, mapState: "unmapped", destroy() {},
+    createBuffer({ size, usage }) {
+      return { size, usage, mapState: "unmapped", destroy() {},
         async mapAsync() { this.mapState = "mapped"; },
-        getMappedRange() { return new ArrayBuffer(size); },
+        getMappedRange() {
+          const range = new ArrayBuffer(size);
+          if (this.table) new Uint32Array(range).set(this.table);
+          return range;
+        },
         unmap() { this.mapState = "unmapped"; } };
     },
     createBindGroup(descriptor) { bindGroups.push(descriptor); return descriptor; },
     createCommandEncoder() {
       return {
         beginComputePass() {
-          computePasses += 1;
           let entry;
           return { setPipeline(p) { entry = p.entryPoint; }, setBindGroup() {},
-            dispatchWorkgroups(x, y) { dispatches.push([entry, x, y]); }, end() {} };
+            dispatchWorkgroups(x, y) { dispatches.push([entry, x * y]); },
+            dispatchWorkgroupsIndirect(_, offset) { dispatches.push([entry, `indirect ${offset}`]); }, end() {} };
         },
-        clearBuffer() {}, copyBufferToBuffer() {}, finish() { return {}; },
+        copyBufferToBuffer(source, _, target) {
+          if (!source.table) return;
+          target.table = source.table.slice();
+          let block = 0;
+          for (const [index, count] of blocksOf.entries()) {
+            target.table.set([block, count], index * 8 + 4);
+            block += count;
+          }
+        },
+        finish() { return {}; },
       };
     },
   };
 }
 
 test("tree runtime wires the active hybrid passes and reuses buffers", async () => {
-  const device = fakeDevice();
+  const device = fakeDevice([2, 1]);
   const runner = createRuntime({ device });
-  const streams = Uint32Array.of(0, 65, 65, 1);
-  await runner.run(new Uint32Array(66 * 2), streams, (labels) => assert.equal(labels.length, 17));
+  const seen = [];
+  await runner.run(["a ".repeat(30), "b"], (starts, labels, table, from, to) =>
+    seen.push([starts.length, [...table], from, to]));
+  // 60 code units take 64 bytes and one takes 32. Up to three blocks, so three workgroups.
+  const table = [0, 60, 0, 0, 0, 2, 0, 0, 64, 65, 0, 0, 2, 1, 0, 0];
+  assert.deepEqual(seen, [[3, table, 0, 3]]);
   assert.deepEqual(device.dispatches, [
-    ["a", 4, 1], ["b", 4, 1], ["c", 4, 1], ["d", 4, 1],
-    ["e", 4, 1], ["f", 2, 1], ["g", 4, 1], ["h", 4, 1],
+    ["a", 1], ["b", 1], ["c", 2], ["d", 3], ["e", 3], ["f", 4],
+    // The tree pass climbs all blocks before the global tree, and descends after it.
+    ["g", 3], ["i", 3], ["h", 2], ["i", 3], ["j", 3],
   ]);
-  assert.equal(device.computePasses, 1);
-  const mix = device.bindGroups.find(({ layout }) => layout === "d");
-  assert.deepEqual(mix.entries.map(({ binding }) => binding), [2, 4, 5, 6, 7, 9]);
+  assert.equal(device.submissions, 2);
+  // Climbing has parameters of its own, so both can go in one submission.
+  assert.deepEqual(device.params, [[0, 3, 2, 3, 0, 1], [0, 3, 2, 3, 0xffff_ffff, 1]]);
+  assert.equal(device.modules.length, 10);
+  assert.match(device.modules[5], /fn f\(/);
+  assert.equal(device.bindGroups.length, 11);
   for (const group of device.bindGroups) {
     // The WebGPU baseline allows at most 8 storage buffers per stage.
-    assert.ok(group.entries.filter(({ binding }) => binding !== 2).length <= 8);
+    assert.ok(group.entries.filter(({ binding }) => binding !== 3).length <= 8);
   }
-  assert.equal(runner.treeBindGroups[3], mix);
-  assert.equal(runner.buffers[BUFFER_SCRATCH][2], 4 * 32 * 16);
-  assert.equal(runner.buffers[10], undefined);
-  assert.equal(runner.buffers[BUFFER_LEAF_STATES][2], 66 * 32 * 2);
-  assert.equal(runner.buffers[BUFFER_CONTEXTS][2], 66 * 32 * 2);
-  assert.match(device.code, /fn f\(/);
-  const before = device.bindGroups.length;
-  await runner.run(new Uint32Array(66 * 2), streams, () => {});
-  assert.equal(device.bindGroups.length, before);
-  await runner.run(new Uint32Array(200 * 2), Uint32Array.of(0, 200), () => {});
-  assert.ok(device.bindGroups.length > before);
+  assert.equal(runner.buffers[BUFFER_SCRATCH].size, 3 * 32 * 16);
+  assert.equal(runner.buffers[BUFFER_LEAF_STATES].size, 3 * 32 * 32 * 2);
+  assert.equal(runner.buffers[BUFFER_CONTEXTS].size, 3 * 32 * CLASSIFIER_INPUT_BYTES);
+  await runner.run(["a ".repeat(30), "b"], () => {});
+  assert.equal(device.bindGroups.length, 11);
+  await runner.run(["a ".repeat(3000), "b"], () => {});
+  assert.ok(device.bindGroups.length > 11);
+});
+
+test("the classifier's inputs fill their buffer exactly", () => {
+  // A smaller buffer only shows in blocks without whitespace, because writes past the end are dropped.
+  const source = createTreeShader(promotedModel);
+  const vectors = Number(/var<workgroup> classifier_inputs: array<vec2<u32>, (\d+)>/.exec(source)[1]);
+  assert.equal(CLASSIFIER_INPUT_BYTES * 32, vectors * 8);
+  assert.match(source, new RegExp(`let out = \\(index - first_block\\) \\* ${vectors}u;`));
+  assert.match(source, new RegExp(`contexts\\[\\(index - first_block\\) \\* ${vectors}u \\+ at\\]`));
 });
 
 test("large batches classify in chunks, each with its own readback", async () => {
-  const device = fakeDevice();
+  const units = 1 << 20;
+  const blocks = 5000;
+  const device = fakeDevice([blocks]);
   const runner = createRuntime({ device });
-  const parts = 4096 * 32 * 12 + 7;
   const seen = [];
-  await runner.run(new Uint32Array(parts * 2), Uint32Array.of(0, parts),
-    (labels, labelOffset, from, to) => seen.push([labels.length, labelOffset, from, to]));
-  const blocks = 4096 * 12 + 1;
-  const chunk = Math.ceil(blocks / 8);
-  // Eight chunks, each a descent and a classification, the first in the same pass as the earlier stages.
-  assert.equal(device.computePasses, 8);
-  for (const stage of ["g", "h"]) {
-    assert.deepEqual(device.dispatches.filter(([entry]) => entry === stage).map(([, x, y]) => x * y),
-      [...new Array(7).fill(chunk), blocks - 7 * chunk]);
-  }
-  assert.deepEqual(device.dispatches.filter(([entry]) => entry < "g").map(([entry]) => entry),
-    ["a", "b", "c", "d", "e", "f"]);
-  // Only one chunk's tree contexts are kept at a time.
-  assert.equal(runner.buffers[BUFFER_CONTEXTS][2], chunk * 32 * 32 * 2);
-  // Chunks cover every part once, in order, and each call's labels start at its own first word.
-  assert.deepEqual(seen.map(([, , from, to]) => [from, to]),
-    Array.from({ length: 8 }, (_, index) => [index * chunk * 32, index < 7 ? (index + 1) * chunk * 32 : parts]));
-  for (const [length, labelOffset, from, to] of seen) {
-    assert.equal(labelOffset, -(from & ~3));
-    assert.equal(length, (((to + 3) & ~3) - (from & ~3)) / 4);
-  }
-  assert.deepEqual([2, 10, 18, 26, 34, 42, 50, 58, 66].map((slot) => runner.buffers[slot] !== undefined),
-    [true, true, true, true, true, true, true, true, false]);
-  // A batch of 4096 blocks or fewer still uses one chunk.
-  const small = fakeDevice();
-  await createRuntime({ device: small })
-    .run(new Uint32Array(4096 * 32 * 2), Uint32Array.of(0, 4096 * 32), () => {});
-  assert.equal(small.computePasses, 1);
+  const consume = (_starts, labels, _table, from, to) => seen.push([labels.length, from, to]);
+  await runner.run(["a".repeat(units)], consume);
+  // The GPU counts the blocks of a batch this large, so all but the stages over text and sources are indirect.
+  assert.deepEqual(device.dispatches.slice(0, 9), [
+    ["a", 129], ["b", 1], ["c", 16385], ["d", "indirect 0"], ["e", "indirect 0"], ["f", 2],
+    ["g", "indirect 0"], ["i", "indirect 0"], ["h", 1],
+  ]);
+  // Sixteen chunks, each a descent and a classification.
+  assert.deepEqual(device.dispatches.slice(9),
+    Array.from({ length: 16 }, () => [["i", "indirect 12"], ["j", "indirect 12"]]).flat());
+  assert.equal(device.submissions, 3 + 16);
+  assert.deepEqual(device.params.slice(2), Array.from({ length: 15 }, (_, chunk) => [12, chunk + 1]));
+  // Only one chunk's classifier inputs are kept at a time. A block has room for 64 code units at first.
+  const capacity = (units >> 6) + 1;
+  const chunkCapacity = Math.ceil(capacity / 16);
+  assert.equal(runner.buffers[BUFFER_LABELS].size >= chunkCapacity * 32, true);
+  assert.ok(runner.buffers[BUFFER_CONTEXTS].size < capacity * 32 * CLASSIFIER_INPUT_BYTES / 8);
+  // Chunks cover every block once, in order.
+  const chunk = Math.ceil(blocks / 16);
+  assert.deepEqual(seen, Array.from({ length: 16 }, (_, index) =>
+    [chunkCapacity * 32, index * chunk, Math.min(blocks, (index + 1) * chunk)]));
+  assert.deepEqual([0, 15, 16].map((index) => runner.buffers[BUFFER_READBACK + index] !== undefined), [true, true, false]);
   // Readback buffers are not bound, so allocating them keeps the bind groups.
-  const before = device.bindGroups.length;
-  await runner.run(new Uint32Array(parts * 2), Uint32Array.of(0, parts), () => {});
-  assert.equal(device.bindGroups.length, before);
+  assert.equal(device.bindGroups.length, 11);
+});
+
+test("a batch with more blocks than expected runs again with room for them", async () => {
+  const units = 1 << 20;
+  const device = fakeDevice([units / 32]);
+  const runner = createRuntime({ device });
+  let covered = 0;
+  await runner.run([";".repeat(units)], (_starts, _labels, _table, from, to) => {
+    assert.equal(from, covered);
+    covered = to;
+  });
+  assert.equal(covered, units / 32);
+  assert.equal(device.submissions, 2 * (3 + 16));
+  assert.ok(runner.buffers[BUFFER_LEAF_STATES].size >= units * 32 * 2);
+  for (let slot = BUFFER_READBACK; slot < runner.buffers.length; slot++) assert.equal(runner.buffers[slot].mapState, "unmapped");
+  // The room is kept, so the next batch runs once.
+  await runner.run([";".repeat(units)], () => {});
+  assert.equal(device.submissions, 3 * (3 + 16));
 });

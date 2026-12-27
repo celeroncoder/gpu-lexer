@@ -13,11 +13,11 @@ The public package exports only `parse(code)`. It requires WebGPU and a secure b
 
 ## How it works
 
-The CPU makes one mechanical pass over the source, splitting it into word runs, horizontal whitespace, newlines, and individual symbols. It records compact language-neutral features such as part kind, length, edge characters, hashes, and neighboring symbol pairs.
+The CPU only copies the source to the GPU, as one byte for each code unit. The GPU splits it into word runs, horizontal whitespace, newlines, and individual symbols, and records compact language-neutral features such as part kind, length, edge characters, hashes, and neighboring symbol pairs.
 
 The GPU embeds those sparse features into 32 learned channels. A five-part neighborhood and exact bidirectional affine scans add ordered local context. A shared-weight binary tree then combines 32-part blocks bottom-up, merges block roots across the whole source, and propagates context back down. A small classifier assigns one of nine visual classes to every original part in parallel; adjacent equal classes become the returned spans.
 
-The promoted runtime is format 9 (`local-affine-tree`), with 50,681 reachable browser weights encoded at five bits each. The current minified package is 24.44 KiB (25,030 bytes) with Brotli compression.
+The promoted runtime is format 9 (`local-affine-tree`), with 50,681 reachable browser weights encoded at five bits each. The current minified package is 26.70 KiB (27,345 bytes) with Brotli compression.
 
 ## Accuracy
 

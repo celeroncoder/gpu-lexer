@@ -2,52 +2,70 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createInspectableRuntime as createRuntime } from "../src/inspect.js";
-import { TREE_FEATURE_STRIDE, TREE_FEATURE_VERSION } from "../src/tree-features.js";
+import { prepareTreeSource, releaseTreePrepared } from "../src/prepare-tree.js";
 
 const syntax = { number: 3, keyword: 4, operator: 8 };
+const BLOCK_PARTS = 32;
+
+// What the GPU finds in the sources: where their parts start, their table, and each part's text by its
+// place among the labels, where a source starts on a block.
+function layOut(sources) {
+  const table = new Uint32Array(sources.length * 8);
+  const parts = [];
+  const bits = [];
+  let units = 0;
+  for (const [index, source] of sources.entries()) {
+    const prepared = prepareTreeSource(source);
+    const [, ranges, , count] = prepared;
+    const block = parts.length / BLOCK_PARTS;
+    table.set([units, units + source.length, bits.length, count, block, Math.ceil(count / BLOCK_PARTS)], index * 8);
+    for (let part = 0; part < count; part++) {
+      bits.push(units + ranges[part * 2]);
+      parts.push(source.slice(ranges[part * 2], ranges[part * 2 + 1]));
+    }
+    releaseTreePrepared(prepared);
+    while (parts.length % BLOCK_PARTS) parts.push("");
+    units += source.length + 32 & -32;
+  }
+  const starts = new Int32Array(units / 32);
+  for (const bit of bits) starts[bit >> 5] |= 1 << bit;
+  return { starts, table, parts, blocks: parts.length / BLOCK_PARTS };
+}
+
+const classOf = (text) => /^\d/.test(text) ? syntax.number : /^[^\w\s]/.test(text) ? syntax.operator : 0;
 
 function createTestRuntime(runOverride) {
   const calls = [];
-  const streamsSeen = [];
-  const run = runOverride ?? (async (features, streams, consume) => {
-    calls.push(features);
-    streamsSeen.push(streams);
-    const count = features.length / TREE_FEATURE_STRIDE;
-    const labels = new Uint32Array(Math.ceil(count / 4));
-    for (let index = 0; index < count; index++) {
-      const packed = features[index * TREE_FEATURE_STRIDE];
-      const kind = packed & 3;
-      const first = (packed >>> 5) & 127;
-      let label = 0;
-      if (first >= 48 && first <= 57) label = syntax.number;
-      if (kind === 3) label = syntax.operator;
-      labels[index >> 2] |= label << ((index & 3) * 8);
-    }
-    return consume(labels);
+  const run = runOverride ?? (async (sources, consume) => {
+    calls.push(sources);
+    const { starts, table, parts, blocks } = layOut(sources);
+    consume(starts, Uint8Array.from(parts, classOf), table, 0, blocks);
   });
-  return { runtime: createRuntime({ run }), calls, streams: streamsSeen };
+  return { runtime: createRuntime({ run }), calls };
 }
 
 test("concurrent requests are coalesced into one tree runner call", async () => {
-  const { runtime, calls, streams } = createTestRuntime();
-  await Promise.all([runtime.parse("a + 1"), runtime.parse("b * 2")]);
-  assert.equal(calls.length, 1);
-  assert.deepEqual([...streams[0]], [0, 5, 5, 5]);
+  const { runtime, calls } = createTestRuntime();
+  const results = await Promise.all([runtime.parse("a + 1"), runtime.parse("b * 2")]);
+  assert.deepEqual(calls, [["a + 1", "b * 2"]]);
+  assert.deepEqual(results.map((spans) => spans.at(-1).end), [5, 5]);
 });
 
-test("a single request reaches the runner without copying its feature buffer", async () => {
+test("a single request reaches the runner alone", async () => {
   const { runtime, calls } = createTestRuntime();
   await runtime.parse("const answer = 42");
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].length, 7 * TREE_FEATURE_STRIDE);
+  assert.deepEqual(calls, [["const answer = 42"]]);
 });
 
 test("mapped labels are consumed synchronously inside the runner callback", async () => {
   let consumed = false;
-  const { runtime } = createTestRuntime(async (_features, _streams, consume) => {
-    const result = consume(Uint32Array.of(syntax.keyword));
+  const { runtime } = createTestRuntime(async (sources, consume) => {
+    const { starts, table } = layOut(sources);
+    const labels = Uint8Array.of(syntax.keyword);
+    consume(starts, labels, table, 0, 1);
+    // The buffer behind the labels is unmapped as soon as the callback returns.
+    labels.fill(0);
     consumed = true;
-    return result;
   });
   const spans = await runtime.parse("value");
   assert.equal(consumed, true);
@@ -55,37 +73,22 @@ test("mapped labels are consumed synchronously inside the runner callback", asyn
 });
 
 test("labels that arrive in chunks rebuild the same spans as labels that arrive whole", async () => {
-  const sources = ["let total = 10 + 20 + 30", "x", "a   +   b * 42 - c / 7 + d", "9 9 9 + + + 9"];
-  // Every label is derived from the part itself, so each chunk can be labeled alone.
-  const labelsFor = (features, from, to) => {
-    const word = from & ~3;
-    const labels = new Uint32Array(Math.ceil((to - word) / 4));
-    for (let part = from; part < to; part++) {
-      const packed = features[part * TREE_FEATURE_STRIDE];
-      const first = (packed >>> 5) & 127;
-      let label = (packed & 3) === 3 ? syntax.operator : first >= 48 && first <= 57 ? syntax.number : 0;
-      // Lower the confidence of some parts so that merged spans carry a minimum across chunks.
-      label |= (part % 5 === 0 ? 6 : 15) << 4;
-      labels[(part - word) >> 2] |= label << (((part - word) & 3) * 8);
+  const sources = ["let total = 10 + 20 + 30; ".repeat(12), "x", "a   +   b * 42 - c / 7 + d\n".repeat(9), "9 ".repeat(80)];
+  // Lower the confidence of some parts so that merged spans carry a minimum across chunks.
+  const label = (text, part) => classOf(text) | (part % 5 === 0 ? 6 : 15) << 4;
+  const chunkedBy = (size) => createTestRuntime(async (batch, consume) => {
+    const { starts, table, parts, blocks } = layOut(batch);
+    const labels = Uint8Array.from(parts, label);
+    for (let from = 0; from < blocks; from += size) {
+      const to = Math.min(blocks, from + size);
+      consume(starts, labels.slice(from * BLOCK_PARTS, to * BLOCK_PARTS), table, from, to);
     }
-    return [labels, -word, from, to];
-  };
-  const whole = createTestRuntime(async (features, _streams, consume) =>
-    consume(labelsFor(features, 0, features.length / TREE_FEATURE_STRIDE)[0]));
-  const expected = await Promise.all(sources.map((source) => whole.runtime.parse(source)));
-  // Chunk boundaries fall inside requests, inside label words, and inside merged spans.
-  for (const size of [1, 3, 5, 6, 11, 1000]) {
-    let calls = 0;
-    const chunked = createTestRuntime(async (features, _streams, consume) => {
-      const count = features.length / TREE_FEATURE_STRIDE;
-      for (let from = 0; from < count; from += size) {
-        calls += 1;
-        consume(...labelsFor(features, from, Math.min(count, from + size)));
-      }
-    });
-    assert.deepEqual(await Promise.all(sources.map((source) => chunked.runtime.parse(source))), expected, `size ${size}`);
-    assert.ok(calls >= 1);
-  }
+  });
+  const parseAll = ({ runtime }) => Promise.all(sources.map((source) => runtime.parse(source)));
+  const expected = await parseAll(chunkedBy(1000));
+  assert.deepEqual(expected.map((spans) => spans.at(-1).end), sources.map(({ length }) => length));
+  // Chunk boundaries fall inside requests, between them, and inside merged spans.
+  for (const size of [1, 2, 3, 5]) assert.deepEqual(await parseAll(chunkedBy(size)), expected, `size ${size}`);
   assert.ok(expected[0].some((span) => span.confidence < 1));
 });
 
@@ -103,18 +106,11 @@ test("a span reports the lowest confidence level among its merged parts", async 
   // whitespace reports the top level and must not lower a span.
   const levels = { a: 15, b: 9, "+": 3, c: 15 };
   const source = "a b + c";
-  const { runtime } = createTestRuntime(async (features, _streams, consume) => {
-    const count = features.length / TREE_FEATURE_STRIDE;
-    const labels = new Uint32Array(Math.ceil(count / 4));
-    let offset = 0;
-    for (const [index, text] of ["a", " ", "b", " ", "+", " ", "c"].entries()) {
-      assert.equal(source.slice(offset, offset + text.length), text);
-      offset += text.length;
-      const label = (text === "+" ? syntax.operator : 0) | ((levels[text] ?? 15) << 4);
-      labels[index >> 2] |= label << ((index & 3) * 8);
-    }
-    assert.equal(count, 7);
-    return consume(labels);
+  const { runtime } = createTestRuntime(async (sources, consume) => {
+    const { starts, table, parts, blocks } = layOut(sources);
+    assert.deepEqual(parts.slice(0, 7), ["a", " ", "b", " ", "+", " ", "c"]);
+    const labels = Uint8Array.from(parts, (text) => (text === "+" ? syntax.operator : 0) | (levels[text] ?? 15) << 4);
+    consume(starts, labels, table, 0, blocks);
   });
   assert.deepEqual(await runtime.parse(source), [
     { type: "plain", start: 0, end: 4, confidence: 10 / 16 },
@@ -131,10 +127,11 @@ test("requests queued during a dispatch are flushed next", async () => {
   let releaseFirst;
   const firstRun = new Promise((resolve) => { releaseFirst = resolve; });
   let calls = 0;
-  const { runtime } = createTestRuntime(async (features, _streams, consume) => {
+  const { runtime } = createTestRuntime(async (sources, consume) => {
     calls += 1;
     if (calls === 1) await firstRun;
-    return consume(new Uint32Array(Math.ceil(features.length / TREE_FEATURE_STRIDE / 4)));
+    const { starts, table, parts, blocks } = layOut(sources);
+    consume(starts, new Uint8Array(parts.length), table, 0, blocks);
   });
   const first = runtime.parse("first");
   await new Promise((resolve) => queueMicrotask(resolve));

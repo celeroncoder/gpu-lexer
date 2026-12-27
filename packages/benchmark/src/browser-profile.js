@@ -1,24 +1,17 @@
-import {
-  BUFFER_BLOCKS, BUFFER_CONTEXTS, BUFFER_FEATURES, BUFFER_LABELS,
-  BUFFER_LEAF_STATES, BUFFER_PARAMS, BUFFER_READBACK, BUFFER_STREAMS,
-  BUFFER_SCRATCH, BUFFER_TREE_UP, createTreeLayout, stageWorkgroups,
-} from "../../core/src/gpu.js";
+import { BUFFER_LABELS } from "../../core/src/gpu.js";
 import { createInspectableRuntime as createRuntime } from "../../core/src/inspect.js";
-import { HIDDEN_SIZE } from "../../core/src/model.runtime.generated.js";
-import { prepareTreeSource, releaseTreePrepared } from "../../core/src/prepare-tree.js";
-import { spansFromRanges } from "../../core/src/spans.js";
+import { spansFromStarts } from "../../core/src/spans.js";
 import { benchmarkLabelReadback } from "./readback.js";
-import { TREE_FEATURE_STRIDE } from "../../core/src/tree-features.js";
 
 const MAP_READ = 1;
 const COPY_SRC = 4;
 const COPY_DST = 8;
-const UNIFORM = 64;
-const STORAGE = 128;
 const QUERY_RESOLVE = 512;
-const TREE_PASS_NAMES = [
-  "local_states", "scan_blocks", "scan_prefixes", "mix_states",
-  "tree_up", "tree_global", "tree_down", "classify",
+const MAX_TIMESTAMPS = 4096;
+// In the order of the runtime's pipelines.
+const PASS_NAMES = [
+  "mark", "arrange", "describe", "local_states", "scan_blocks", "scan_prefixes",
+  "mix_states", "tree_global", "tree_down", "classify",
 ];
 
 /** Benchmark-only phase profiler. Nothing in this module is bundled by core. */
@@ -28,160 +21,115 @@ export async function profileHighlight(source, {
   compareReadback = true,
   profileGpuPasses = false,
 } = {}) {
-  const totalStarted = performance.now();
   let started = performance.now();
-  const prepared = prepareTreeSource(source);
-  const [features, ranges, streams, tokenCount] = prepared;
-  const preparationMs = performance.now() - started;
-  try {
-    started = performance.now();
-    await runner.initialize();
-    const initializationMs = performance.now() - started;
-    if (!tokenCount) {
-      const spans = spansFromRanges(ranges, new Uint32Array());
-      return { phases: { preparationMs, initializationMs }, spans };
-    }
-    const inference = await runProfiledInference(runner, features, streams, profileGpuPasses);
-    started = performance.now();
-    const spans = spansFromRanges(ranges, inference.labels);
-    const reconstructionMs = performance.now() - started;
-    started = performance.now();
-    if (target) renderSpans(target, source, spans);
-    const domMs = performance.now() - started;
-    const totalMs = performance.now() - totalStarted;
-    // Run experimental comparisons after the primary timing so their extra
-    // pipelines and synchronization cannot contaminate the highlight total.
-    const readbackComparison = compareReadback
-      ? await benchmarkLabelReadback(runner.device, inference.labelBuffer, tokenCount)
-      : null;
-    return {
-      tokens: tokenCount,
-      spans: spans.length,
-      phases: {
-        preparationMs,
-        initializationMs,
-        bufferSetupMs: inference.bufferSetupMs,
-        uploadMs: inference.uploadMs,
-        commandEncodingMs: inference.commandEncodingMs,
-        gpuMs: inference.gpuMs,
-        readbackMs: inference.readbackMs,
-        ...(inference.gpuPasses ? { gpuPasses: inference.gpuPasses } : {}),
-        reconstructionMs,
-        domMs,
-        totalMs,
-      },
-      readbackComparison,
-    };
-  } finally {
-    releaseTreePrepared(prepared);
-  }
-}
+  await runner.initialize();
+  const initializationMs = performance.now() - started;
+  if (!source) return { phases: { initializationMs }, spans: [] };
 
-async function runProfiledInference(runner, features, streams, profileGpuPasses) {
-  return runProfiledTree(runner, features, streams, profileGpuPasses);
-}
-
-async function runProfiledTree(runner, features, streams, profileGpuPasses) {
   const { device } = runner;
-  const tokenCount = features.length / TREE_FEATURE_STRIDE;
-  const labelBytes = Math.ceil(tokenCount / 4) * 4;
-  let started = performance.now();
-  const featureBuffer = runner.ensureBuffer(BUFFER_FEATURES, features.byteLength, STORAGE | COPY_DST);
-  const labelBuffer = runner.ensureBuffer(BUFFER_LABELS, labelBytes, STORAGE | COPY_SRC | COPY_DST);
-  const readBuffer = runner.ensureBuffer(BUFFER_READBACK, labelBytes, MAP_READ | COPY_DST);
-  const paramsBuffer = runner.ensureBuffer(BUFFER_PARAMS, 16, UNIFORM | COPY_DST);
-  const layout = runner.treeLayout = createTreeLayout(features, streams, runner.treeLayout);
-  const [, , metadata, blocks, blockCount, treeNodes] = layout;
-  const streamBuffer = runner.ensureBuffer(BUFFER_STREAMS, metadata.byteLength, STORAGE | COPY_DST);
-  const blockBuffer = runner.ensureBuffer(BUFFER_BLOCKS, blocks.byteLength, STORAGE | COPY_DST);
-  runner.ensureBuffer(BUFFER_LEAF_STATES, tokenCount * HIDDEN_SIZE * 2, STORAGE);
-  runner.ensureBuffer(BUFFER_TREE_UP, treeNodes * HIDDEN_SIZE * 2, STORAGE);
-  runner.ensureBuffer(BUFFER_CONTEXTS, tokenCount * HIDDEN_SIZE * 2, STORAGE);
-  runner.ensureBuffer(BUFFER_SCRATCH,
-    Math.max(blockCount * HIDDEN_SIZE * 16, treeNodes * HIDDEN_SIZE * 4), STORAGE);
-  const timestampCount = TREE_PASS_NAMES.length * 2;
-  const timestampsEnabled = profileGpuPasses && device.features?.has?.("timestamp-query");
-  const timestampSet = timestampsEnabled
-    ? device.createQuerySet({ type: "timestamp", count: timestampCount })
-    : null;
-  const timestampResolve = timestampsEnabled
-    ? runner.ensureBuffer(13, timestampCount * 8, QUERY_RESOLVE | COPY_SRC)
-    : null;
-  const timestampReadback = timestampsEnabled
-    ? runner.ensureBuffer(14, timestampCount * 8, MAP_READ | COPY_DST)
-    : null;
-  const bufferSetupMs = performance.now() - started;
-
+  const passTimer = profileGpuPasses && device.features?.has?.("timestamp-query") ? timePasses(runner) : null;
+  const { queue } = device;
+  const { submit } = queue;
+  let submitted;
+  queue.submit = (commands) => {
+    submitted ??= performance.now();
+    return submit.call(queue, commands);
+  };
+  let state;
+  let tokens = 0;
+  let lastChunk = 0;
+  let labeled = 0;
+  let reconstructionMs = 0;
   started = performance.now();
-  device.queue.writeBuffer(featureBuffer, 0, features);
-  device.queue.writeBuffer(streamBuffer, 0, metadata);
-  device.queue.writeBuffer(blockBuffer, 0, blocks);
-  runner.scanParams.set([streams.length / 2, 0, blockCount, 0]);
-  device.queue.writeBuffer(paramsBuffer, 0, runner.scanParams);
-  const uploadMs = performance.now() - started;
-
-  started = performance.now();
-  const encoder = device.createCommandEncoder();
-  encoder.clearBuffer(labelBuffer, 0, labelBytes);
-  const groups = runner.treeBindGroups ??= runner.createTreeBindGroups();
-  const dispatches = [...stageWorkgroups(blockCount, streams.length / 2), blockCount, blockCount]
-    .map((count, index) => [runner.pipelines[index], groups[index], count]);
-  if (timestampSet) {
-    dispatches.forEach(([pipeline, group, count], index) =>
-      encode(encoder, pipeline, group, count, timestampSet, index));
-  } else {
-    const pass = encoder.beginComputePass();
-    dispatches.forEach(([pipeline, group, count]) => dispatch(pass, pipeline, group, count));
-    pass.end();
+  try {
+    await runner.run([source], (starts, labels, stream, from, to) => {
+      labeled = performance.now();
+      state = spansFromStarts(starts, labels, stream, from, to, state);
+      reconstructionMs += performance.now() - labeled;
+      lastChunk = state.part - tokens;
+      tokens = state.part;
+    });
+  } finally {
+    // The device's own method is on its prototype.
+    delete queue.submit;
+    passTimer?.stop();
   }
-  encoder.copyBufferToBuffer(labelBuffer, 0, readBuffer, 0, labelBytes);
-  if (timestampSet) {
-    encoder.resolveQuerySet(timestampSet, 0, timestampCount, timestampResolve, 0);
-    encoder.copyBufferToBuffer(timestampResolve, 0, timestampReadback, 0, timestampCount * 8);
-  }
-  const commands = encoder.finish();
-  const commandEncodingMs = performance.now() - started;
-
-  started = performance.now();
-  device.queue.submit([commands]);
-  await device.queue.onSubmittedWorkDone();
-  const gpuMs = performance.now() - started;
-  started = performance.now();
-  await readBuffer.mapAsync(1);
-  const labels = new Uint32Array(readBuffer.getMappedRange(), 0, labelBytes / 4).slice();
-  const readbackMs = performance.now() - started;
-  readBuffer.unmap();
-  let gpuPasses;
-  if (timestampReadback) {
-    await timestampReadback.mapAsync(1);
-    const values = new BigUint64Array(timestampReadback.getMappedRange(), 0, timestampCount);
-    gpuPasses = Object.fromEntries(TREE_PASS_NAMES.map((name, index) => [
-      name,
-      Number(values[index * 2 + 1] - values[index * 2]) / 1e6,
-    ]));
-    timestampReadback.unmap();
-    timestampSet.destroy();
-  }
-  return { labels, labelBuffer, bufferSetupMs, uploadMs, commandEncodingMs, gpuMs, readbackMs, gpuPasses };
-}
-
-function encode(encoder, pipeline, bindGroup, workgroups, timestampSet, passIndex) {
-  const pass = encoder.beginComputePass(timestampSet ? {
-    timestampWrites: {
-      querySet: timestampSet,
-      beginningOfPassWriteIndex: passIndex * 2,
-      endOfPassWriteIndex: passIndex * 2 + 1,
+  const { spans } = state;
+  const domStarted = performance.now();
+  if (target) renderSpans(target, source, spans);
+  const finished = performance.now();
+  // Run experimental comparisons after the primary timing so their extra
+  // pipelines and synchronization cannot contaminate the highlight total.
+  // The label buffer keeps the last chunk only.
+  const readbackComparison = compareReadback
+    ? await benchmarkLabelReadback(device, runner.buffers[BUFFER_LABELS], lastChunk)
+    : null;
+  const gpuPasses = await passTimer?.read();
+  return {
+    tokens,
+    spans: spans.length,
+    phases: {
+      initializationMs,
+      // Text to bytes, buffers, and uploads.
+      preparationMs: submitted - started,
+      // Until the last labels arrive. Spans are rebuilt meanwhile, except those of the last chunk.
+      gpuMs: labeled - submitted,
+      ...(gpuPasses ? { gpuPasses } : {}),
+      reconstructionMs,
+      domMs: finished - domStarted,
+      totalMs: finished - started,
     },
-  } : undefined);
-  dispatch(pass, pipeline, bindGroup, workgroups);
-  pass.end();
+    readbackComparison,
+  };
 }
 
-function dispatch(pass, pipeline, bindGroup, workgroups) {
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0, bindGroup);
-  const x = Math.min(65_535, workgroups);
-  pass.dispatchWorkgroups(x, Math.ceil(workgroups / x));
+/** Give every dispatch a compute pass of its own with timestamps, until stopped. */
+function timePasses({ device, pipelines }) {
+  const querySet = device.createQuerySet({ type: "timestamp", count: MAX_TIMESTAMPS });
+  const names = [];
+  const { createCommandEncoder } = device;
+  device.createCommandEncoder = (...options) => {
+    const encoder = createCommandEncoder.apply(device, options);
+    const { beginComputePass } = encoder;
+    encoder.beginComputePass = () => {
+      let pass;
+      return {
+        setPipeline(pipeline) {
+          pass?.end();
+          const index = names.push(PASS_NAMES[pipelines.indexOf(pipeline)]) - 1;
+          pass = beginComputePass.call(encoder, {
+            timestampWrites: { querySet, beginningOfPassWriteIndex: index * 2, endOfPassWriteIndex: index * 2 + 1 },
+          });
+          pass.setPipeline(pipeline);
+        },
+        setBindGroup: (...group) => pass.setBindGroup(...group),
+        dispatchWorkgroups: (...counts) => pass.dispatchWorkgroups(...counts),
+        dispatchWorkgroupsIndirect: (...at) => pass.dispatchWorkgroupsIndirect(...at),
+        end: () => pass.end(),
+      };
+    };
+    return encoder;
+  };
+  return {
+    stop() { delete device.createCommandEncoder; },
+    async read() {
+      const size = names.length * 16;
+      const resolved = device.createBuffer({ size, usage: QUERY_RESOLVE | COPY_SRC });
+      const readback = device.createBuffer({ size, usage: MAP_READ | COPY_DST });
+      const encoder = device.createCommandEncoder();
+      encoder.resolveQuerySet(querySet, 0, names.length * 2, resolved, 0);
+      encoder.copyBufferToBuffer(resolved, 0, readback, 0, size);
+      device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(1);
+      const times = new BigUint64Array(readback.getMappedRange());
+      const passes = {};
+      for (const [index, name] of names.entries()) {
+        passes[name] = (passes[name] ?? 0) + Number(times[index * 2 + 1] - times[index * 2]) / 1e6;
+      }
+      for (const resource of [querySet, resolved, readback]) resource.destroy();
+      return passes;
+    },
+  };
 }
 
 function renderSpans(target, source, spans) {
