@@ -32,9 +32,9 @@ for (let code = 0; code < 128; code++) {
   }
 }
 // Pair codes 1-14 in order. Code 15 is never emitted.
-const PAIRS = "///**/--=>::</{{${}}->???.<>";
-for (let index = 0; index < PAIRS.length; index += 2) {
-  PAIR_CODES[PAIRS.charCodeAt(index) << 7 | PAIRS.charCodeAt(index + 1)] = index / 2 + 1;
+export const SYMBOL_PAIRS = ["//", "/*", "*/", "--", "=>", "::", "</", "{{", "${", "}}", "->", "??", "?.", "<>"];
+for (const [index, pair] of SYMBOL_PAIRS.entries()) {
+  PAIR_CODES[pair.charCodeAt(0) << 7 | pair.charCodeAt(1)] = index + 1;
 }
 
 function createWorkspace() {

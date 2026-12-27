@@ -1,5 +1,6 @@
 import { TREE_HIDDEN_SIZE } from "./constants.js";
 import { runtimeTensorLayout, validTreeContext } from "./model-layout.js";
+import { SYMBOL_PAIRS } from "./prepare-tree.js";
 import {
   TREE_SECONDARY_HASH_BUCKETS, TREE_SYMBOL_PAIR_BUCKETS,
   isTreeFeatureVersion, runtimeTreeFeatureLayout, treeInputSize, treeScaleBuckets,
@@ -7,17 +8,20 @@ import {
 
 const BLOCK = 32;
 const HIDDEN = TREE_HIDDEN_SIZE;
-const HEAP = BLOCK * 2 - 1;
-// Share the block's workgroup storage across four tokens at a time. Each
-// token keeps its original channel arithmetic and ordered recurrent updates.
-const LOCAL_TOKEN_LANES = 4;
-const CLASSIFIER_TOKENS = 8;
-const CLASSIFIER_LANES = 8;
-const NEIGHBOR_LANES = 256;
-// tree_down_classify runs 64 threads: two lanes per hidden channel.
-const TREE_HALVES = 2;
+// States are vectors of four channels, QUADS of them for each part or tree node.
+const QUADS = HIDDEN / 4;
+// One thread for each vector of 16 parts, in passes that work on one block.
+const LANES = QUADS * 16;
+// A thread of the classifier computes four units for eight parts, so that every weight load serves all of them.
+const SHARED = 8;
+// Multiplier of a hash that sends every symbol pair to a different one of 16 slots.
+const PAIR_HASH = 2473;
+// The longest run of blocks that a thread of scan_prefixes reduces by itself.
+const MAX_RUN = 32;
+// The scan of the source works on this many words of 32 code units at a time.
+export const SEGMENT_WORDS = 256;
 
-export function createTreeShader(model, { f16 = false } = {}) {
+export function createTreeShader(model) {
   const hidden = model.hiddenSize;
   const classifier = model.architecture.classifierDimensions;
   const auxiliary = model.architecture.auxiliaryStates.length;
@@ -25,7 +29,7 @@ export function createTreeShader(model, { f16 = false } = {}) {
   const hashBuckets = model.architecture.lexemeHashBuckets ?? 128;
   const featureVersion = model.featureVersion;
   const scaleBuckets = model.architecture.scaleBuckets;
-  const featureLayout = runtimeTreeFeatureLayout(hashBuckets, featureVersion);
+  const feature = runtimeTreeFeatureLayout(hashBuckets, featureVersion);
   if (!validTreeContext(model) || model.model !== "hierarchical-tree" ||
       !isTreeFeatureVersion(featureVersion) || model.inputSize !== treeInputSize(hashBuckets, featureVersion) ||
       hidden !== HIDDEN || classifier < 1 || classifier > 256 ||
@@ -36,679 +40,880 @@ export function createTreeShader(model, { f16 = false } = {}) {
          model.architecture.neighborSymbolHashBuckets !== TREE_SYMBOL_PAIR_BUCKETS))) {
     throw new Error("promoted hierarchical-tree model is incompatible with this runtime");
   }
-  const tensors = Object.fromEntries(runtimeTensorLayout(model).map((value) => [value.name, value]));
-  const offset = (name) => {
-    if (!tensors[name]) throw new Error(`promoted hierarchical-tree model is missing ${name}`);
-    return tensors[name].offset;
-  };
-  // The classifier and auxiliary heads read four output units per load
-  // through the vec4 view of the weights; see quadShape in model-layout.js.
-  if (["classifierInput", "classifierBias", "auxiliaryOutput", "auxiliaryBias"].some((name) => offset(name) % 4)) {
-    throw new Error("classifier head tensors must start on vec4 boundaries of the weight buffer");
+  // Matrices are addressed by 4 by 4 tile, and vectors by vec4.
+  const constants = runtimeTensorLayout(model).map(({ name, offset, scale, matrix }) => {
+    const constant = name.replace(/[A-Z]/g, "_$&").toUpperCase();
+    return matrix
+      ? `const ${constant} = ${offset / 16}u;\nconst ${constant}_SCALE = f32(${Math.fround(scale)});`
+      : `const ${constant} = ${offset / 4}u;`;
+  }).join("\n");
+  const inputQuads = QUADS * 2 + auxiliary / 4;
+  const unitQuads = classifier / 4;
+  const scoreQuads = Math.ceil(outputs / 4);
+  const eight = Array.from({ length: SHARED }, (_, index) => index);
+  // Each pair has a slot of its own, with its characters and its code. A test checks that none collide.
+  const pairs = new Uint32Array(16);
+  for (const [index, pair] of SYMBOL_PAIRS.entries()) {
+    const characters = pair.charCodeAt(0) << 8 | pair.charCodeAt(1);
+    pairs[characters * PAIR_HASH >> 10 & 15] = characters << 4 | index + 1;
   }
-  const embedding = offset("featureEmbedding") ? `${offset("featureEmbedding")}u + ` : "";
-  const contextType = f16 ? "f16" : "f32";
-  const cast = (value) => f16 ? `f16(${value})` : value;
-  const read = (value) => f16 ? `f32(${value})` : value;
-  const quantize = (value) => f16 ? `f32(f16(${value}))` : value;
-  const enable = f16 ? "enable f16;\n" : "";
-  const partnerDepth = Math.log2(hidden) - 1;
-  const hashFeature = hashBuckets ? `
-  if (kind == 0u) {
-    sum += weights[${embedding}(${featureLayout.primaryHash}u + ((packed >> 19u) & ${Math.min(255, hashBuckets - 1)}u)) * ${hidden}u + h];${featureVersion >= 3 ? `
-    sum += weights[${embedding}(${featureLayout.secondaryHash}u + ((context >> 15u) & 127u)) * ${hidden}u + h];` : ""}
-  }` : "";
-  const symbolPairFeatures = featureVersion >= 3 ? `
+  const classifierLanes = Math.max(64, classifier);
+  // Adds a row of the embeddings to one half of the sums.
+  const add = (sums, row) => `{ let row = FEATURE_EMBEDDING + (${row}); ${sums} += vec4<u32>(matrices[row][half * 2u], matrices[row][half * 2u + 1u]); }`;
+  const hashFeatures = `
+  if ((packed & 3u) == 0u) {
+    ${add("low", `${feature.primaryHash}u + ((packed >> 19u) & ${Math.min(255, hashBuckets - 1)}u)`)} rows++;${featureVersion >= 3 ? `
+    ${add("low", `${feature.secondaryHash}u + ((context >> 15u) & 127u)`)} rows++;` : ""}
+  }`;
+  const symbolPairFeatures = `
   let previous_symbol_pair = (context >> 22u) & 31u;
-  let next_symbol_pair = (context >> 27u) & 31u;
-  if (previous_symbol_pair != 0u) {
-    sum += weights[${embedding}(${featureLayout.previousSymbolPair}u + previous_symbol_pair - 1u) * ${hidden}u + h];
-  }
-  if (next_symbol_pair != 0u) {
-    sum += weights[${embedding}(${featureLayout.nextSymbolPair}u + next_symbol_pair - 1u) * ${hidden}u + h];
-  }` : "";
+  let next_symbol_pair = context >> 27u;
+  if (previous_symbol_pair != 0u) { ${add("high", `${feature.previousSymbolPair - 1}u + previous_symbol_pair`)} rows++; }
+  if (next_symbol_pair != 0u) { ${add("high", `${feature.nextSymbolPair - 1}u + next_symbol_pair`)} rows++; }`;
+  const four = eight.slice(0, 4);
 
-  return /* wgsl */ `${enable}
-struct Params { stream_count: u32, first_block: u32, block_count: u32, tree_nodes: u32, }
-struct TreeStream { part_start: u32, part_count: u32, block_start: u32, block_count: u32, tree_offset: u32, tree_power: u32, }
-struct TreeBlock { part_start: u32, part_count: u32, block_stream: u32, local_index: u32, }
-@group(0) @binding(0) var<storage, read> features: array<u32>;
-@group(0) @binding(1) var<storage, read_write> labels: array<atomic<u32>>;
-@group(0) @binding(2) var<uniform> params: Params;
-@group(0) @binding(3) var<storage, read> streams: array<TreeStream>;
-@group(0) @binding(4) var<storage, read> weights: array<f32>;
-@group(0) @binding(5) var<storage, read_write> leaf_states: array<${contextType}>;
-@group(0) @binding(6) var<storage, read_write> tree_up: array<${contextType}>;
-@group(0) @binding(7) var<storage, read> reserved_7: array<u32>;
-@group(0) @binding(8) var<storage, read> reserved_8: array<u32>;
-@group(0) @binding(9) var<storage, read> blocks: array<TreeBlock>;
-@group(0) @binding(11) var<storage, read_write> scratch: array<f32>;
-@group(0) @binding(12) var<storage, read_write> hybrid_neighbors: array<vec2<u32>>;
-// The same buffer as weights, read four at a time by the classifier heads.
-@group(0) @binding(13) var<storage, read> weights4: array<vec4<f32>>;
-var<workgroup> hybrid_work: array<vec4<f32>, ${BLOCK * hidden}>;
-var<workgroup> local_tree: array<f32, ${HEAP * hidden}>;
-var<workgroup> classifier_leaves: array<f32, ${CLASSIFIER_TOKENS * hidden}>;
-var<workgroup> classifier_auxiliary: array<f32, ${CLASSIFIER_TOKENS * auxiliary}>;
-var<workgroup> classifier_projected: array<f32, ${CLASSIFIER_TOKENS * classifier}>;
-var<workgroup> classifier_scores: array<f32, ${CLASSIFIER_TOKENS * outputs}>;
-var<workgroup> neighbor_scan: array<u32, ${NEIGHBOR_LANES}>;
+  return /* wgsl */ `
+struct Params { words: u32, stream_count: u32, block_capacity: u32, chunk: u32, chunk_count: u32, }
+// Each source is a stream. The host sets where its text starts and ends, and arrange() the rest. Part
+// first_part + n of the text is part 32 * block_start + n: the parts of a stream start on a block.
+struct TreeStream {
+  text_start: u32, text_end: u32, first_part: u32, part_count: u32,
+  block_start: u32, block_count: u32, tree_offset: u32, tree_power: u32,
+}
+// Sources as bytes: ASCII as it is, 95 for every other code unit, and 255 between sources.
+@group(0) @binding(0) var<storage, read> text: array<u32>;
+// A bit for each code unit that starts a part, then for each 32 of them the parts before them in their segment.
+@group(0) @binding(1) var<storage, read_write> starts: array<u32>;
+// The parts before each segment.
+@group(0) @binding(2) var<storage, read_write> segments: array<u32>;
+@group(0) @binding(3) var<uniform> params: Params;
+@group(0) @binding(4) var<storage, read_write> stream_table: array<TreeStream>;
+// Workgroups for the passes over all blocks, then for those over a chunk of them.
+@group(0) @binding(5) var<storage, read_write> dispatches: array<u32, 6>;
+@group(0) @binding(6) var<storage, read_write> features: array<vec2<u32>>;
+// For each block a bit for each part that is not whitespace, and the stream.
+@group(0) @binding(7) var<storage, read_write> block_table: array<array<atomic<u32>, 2>>;
+// Integer weights, which 16 bits hold exactly, in 4 by 4 tiles. Products are scaled after they are summed.
+@group(0) @binding(8) var<storage, read> matrices: array<array<vec2<u32>, 4>>;
+@group(0) @binding(9) var<storage, read> vectors: array<vec4<f32>>;
+// Each part's local state before its tanh, then the leaf that replaces it.
+@group(0) @binding(10) var<storage, read_write> leaf_states: array<vec2<u32>>;
+@group(0) @binding(11) var<storage, read_write> tree_up_states: array<vec2<u32>>;
+// First each block's affine step and incoming states, then the global tree on its way down.
+@group(0) @binding(12) var<storage, read_write> scratch: array<vec4<f32>>;
+// The tree context and the label of each part of the chunk being classified.
+@group(0) @binding(13) var<storage, read_write> contexts: array<vec2<u32>>;
+@group(0) @binding(14) var<storage, read_write> labels: array<u32>;
+// The tables again, for the passes that only read them: what decides whether a barrier is reached may
+// only come from memory that cannot change.
+@group(0) @binding(15) var<storage, read> streams: array<TreeStream>;
+@group(0) @binding(16) var<storage, read> blocks: array<vec2<u32>>;
 
-fn flat_group(id: vec3<u32>) -> u32 { return id.x + id.y * 65535u; }
-fn flat_id(id: vec3<u32>) -> u32 { return id.x + id.y * 4194240u; }
-fn sigmoid(value: f32) -> f32 { return 1.0 / (1.0 + exp(-value)); }
-fn store_projected(at: u32, projected: vec4<f32>) {
-  classifier_projected[at] = projected.x;
-  classifier_projected[at + 1u] = projected.y;
-  classifier_projected[at + 2u] = projected.z;
-  classifier_projected[at + 3u] = projected.w;
+${constants}
+const NONE = 0xffffffffu;
+// The most workgroups WebGPU allows along one side of a dispatch.
+const WIDEST = 65535u;
+
+// The passes over a block use these again and again, because less workgroup memory lets a GPU run more
+// workgroups at a time. local_tree holds a tree of ${BLOCK * 2 - 1} nodes, or whatever the pass says.
+var<workgroup> local_tree: array<vec2<u32>, ${BLOCK * 2 * QUADS}>;
+// Two sets of states for a block.
+var<workgroup> states: array<vec2<u32>, ${BLOCK * 2 * QUADS}>;
+var<workgroup> scan_keep: array<vec4<f32>, ${BLOCK * QUADS}>;
+var<workgroup> scan_sum: array<vec4<f32>, ${BLOCK * QUADS}>;
+var<workgroup> classifier_inputs: array<vec2<u32>, ${BLOCK * inputQuads}>;
+var<workgroup> classifier_units: array<vec2<u32>, ${BLOCK * unitQuads}>;
+var<workgroup> part_counts: array<u32, ${SEGMENT_WORDS}>;
+
+fn flat_group(id: vec3<u32>) -> u32 { return id.x + id.y * WIDEST; }
+fn sigmoid(value: vec4<f32>) -> vec4<f32> { return 1.0 / (1.0 + exp(-value)); }
+// Four channels in 16 bits each, without the optional shader-f16 feature.
+fn load(value: vec2<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(value.x), unpack2x16float(value.y)); }
+fn store(value: vec4<f32>) -> vec2<u32> { return vec2<u32>(pack2x16float(value.xy), pack2x16float(value.zw)); }
+// The same for channels between -1 and 1, with an error of at most 1/65534 everywhere. Halves lose more
+// near 1, where most local states are.
+fn load_unit(value: vec2<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16snorm(value.x), unpack2x16snorm(value.y)); }
+fn store_unit(value: vec4<f32>) -> vec2<u32> { return vec2<u32>(pack2x16snorm(value.xy), pack2x16snorm(value.zw)); }
+// The columns of a 4 by 4 matrix. A shader that uses WGSL's own matrices takes 12 ms longer to compile on Metal.
+struct Tile { a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32>, }
+fn tile(index: u32) -> Tile {
+  let value = matrices[index];
+  return Tile(load(value[0]), load(value[1]), load(value[2]), load(value[3]));
 }
-fn styled_part(block: TreeBlock, part: u32) -> bool {
-  if (part >= block.part_count) { return false; }
-  let kind = features[(block.part_start + part) * 2u] & 3u;
-  return kind != 1u && kind != 2u;
+fn apply(m: Tile, v: vec4<f32>) -> vec4<f32> { return m.a * v.x + m.b * v.y + m.c * v.z + m.d * v.w; }
+
+${scanStages(pairs)}
+struct Block { part_start: u32, part_count: u32, styled_parts: u32, stream: TreeStream, }
+fn block_total() -> u32 {
+  let last = streams[params.stream_count - 1u];
+  return last.block_start + last.block_count;
 }
-fn raw_state(token: u32, start: u32, end: u32, h: u32) -> f32 {
-  if (token < start || token >= end) { return 0.0; }
-  let packed = features[token * 2u];
-  let context = features[token * 2u + 1u];
-  let kind = packed & 3u;
-  var sum = weights[${embedding}kind * ${hidden}u + h];
-  sum += weights[${embedding}(4u + ((packed >> 2u) & 7u)) * ${hidden}u + h];
-  sum += weights[${embedding}(12u + ((packed >> 5u) & 127u)) * ${hidden}u + h];
-  sum += weights[${embedding}(140u + ((packed >> 12u) & 127u)) * ${hidden}u + h];${hashFeature}
-  let flag_offset = ${featureLayout.flags}u;
-  let flags = context & 127u;
-  for (var bit = 0u; bit < 7u; bit++) {
-    if ((flags & (1u << bit)) != 0u) {
-      sum += weights[${embedding}(flag_offset + bit) * ${hidden}u + h];
-    }
-  }
+fn chunk_blocks() -> u32 { return (block_total() + params.chunk_count - 1u) / params.chunk_count; }
+fn styled(block: u32) -> u32 { return blocks[block].x; }
+fn load_block(index: u32) -> Block {
+  let stream = streams[blocks[index].y];
+  let first = (index - stream.block_start) * ${BLOCK}u;
+  return Block(index * ${BLOCK}u, min(${BLOCK}u, stream.part_count - first), styled(index), stream);
+}
+
+// Sums half of a part's feature embeddings into local_tree. Their weights are bytes from 0 to 31, sixteen too
+// high, so a word adds four channels at once, and has room for eight rows.
+fn embed(part: u32, slot: u32, half: u32) {
+  let packed = features[part].x;
+  let context = features[part].y;
+  var low = vec4<u32>();
+  var high = vec4<u32>();
+  var rows = 4u;
+  ${add("low", "packed & 3u")}
+  ${add("low", "4u + ((packed >> 2u) & 7u)")}
+  ${add("low", "12u + ((packed >> 5u) & 127u)")}
+  ${add("low", "140u + ((packed >> 12u) & 127u)")}${hashBuckets ? hashFeatures : ""}
   let previous_pair = (context >> 7u) & 15u;
   let next_pair = (context >> 11u) & 15u;
-  if (previous_pair != 0u) {
-    sum += weights[${embedding}(${featureLayout.previousPair}u + previous_pair - 1u) * ${hidden}u + h];
+  if (previous_pair != 0u) { ${add("low", `${feature.previousPair - 1}u + previous_pair`)} rows++; }
+  if (next_pair != 0u) { ${add("low", `${feature.nextPair - 1}u + next_pair`)} rows++; }
+  // No part has more than five flags.
+  for (var flags = context & 127u; flags != 0u; flags &= flags - 1u) { ${add("high", `${feature.flags}u + firstTrailingBit(flags)`)} rows++; }${featureVersion >= 3 ? symbolPairFeatures : ""}
+  let shifts = vec4<u32>(0u, 8u, 16u, 24u);
+  for (var q = 0u; q < ${QUADS / 2}u; q++) {
+    let sum = ((vec4<u32>(low[q]) >> shifts) & vec4<u32>(255u)) + ((vec4<u32>(high[q]) >> shifts) & vec4<u32>(255u));
+    local_tree[slot * ${QUADS}u + half * ${QUADS / 2}u + q] = store(vec4<f32>(sum) - f32(rows * 16u));
   }
-  if (next_pair != 0u) {
-    sum += weights[${embedding}(${featureLayout.nextPair}u + next_pair - 1u) * ${hidden}u + h];
-  }${symbolPairFeatures}
-  return sum;
 }
 
-// Raw embeddings of the current block's parts are cached in hybrid_work[.w];
-// parts outside the block (window edges and distant neighbors) are computed.
-fn block_raw_state(token: u32, block: TreeBlock, start: u32, end: u32, h: u32) -> f32 {
-  if (token >= block.part_start && token < block.part_start + block.part_count) {
-    return hybrid_work[(token - block.part_start) * ${hidden}u + h].w;
-  }
-  return raw_state(token, start, end, h);
-}
-
-fn local_state(token: u32, block: TreeBlock, h: u32, start: u32, end: u32, neighbors: vec2<f32>) -> f32 {
-  var sum = weights[${offset("leafBias")}u + h];
-  for (var d = 0u; d < 5u; d++) {
-    if (token + d >= start + 2u && token + d < end + 2u) {
-      sum += block_raw_state(token + d - 2u, block, start, end, h) *
-        weights[${offset("localOffsetScale")}u + d * ${hidden}u + h];
+// The nearest part outside the block that is not whitespace, before or after it.
+fn nearest_styled(index: u32, stream: TreeStream, after: bool) -> u32 {
+  if (after) {
+    for (var other = index + 1u; other < stream.block_start + stream.block_count; other++) {
+      if (styled(other) != 0u) { return other * ${BLOCK}u + firstTrailingBit(styled(other)); }
+    }
+  } else {
+    for (var other = index; other > stream.block_start; other--) {
+      if (styled(other - 1u) != 0u) { return (other - 1u) * ${BLOCK}u + firstLeadingBit(styled(other - 1u)); }
     }
   }
-  sum += block_raw_state(bitcast<u32>(neighbors.x), block, start, end, h) * weights[${offset("localNonspaceScale")}u + h];
-  sum += block_raw_state(bitcast<u32>(neighbors.y), block, start, end, h) * weights[${offset("localNonspaceScale") + hidden}u + h];
-  return tanh(sum);
+  return NONE;
 }
 
-fn affine_at(part: u32, h: u32) -> vec2<f32> {
-  var input = weights[${offset("stateInputBias")}u + h];
-  var gate = weights[${offset("stateGateBias")}u + h];
-  for (var c = 0u; c < ${hidden}u; c++) {
-    let value = hybrid_work[part * ${hidden}u + c].x;
-    input += value * weights[${offset("stateInput")}u + c * ${hidden}u + h];
-    gate += value * weights[${offset("stateGate")}u + c * ${hidden}u + h];
+// The parts whose features a block needs: its own, then the two parts before the block, the two after it, and
+// its nearest styled parts outside it.
+fn raw_part(slot: u32, index: u32, block: Block) -> u32 {
+  if (slot < ${BLOCK}u) { return select(NONE, block.part_start + slot, slot < block.part_count); }
+  if (slot < ${BLOCK + 2}u) {
+    return select(NONE, block.part_start + slot - ${BLOCK + 2}u, index > block.stream.block_start);
   }
-  let a = sigmoid(gate);
-  return vec2<f32>(a, (1.0 - a) * tanh(input));
+  if (slot < ${BLOCK + 4}u) {
+    let part = block.part_start + block.part_count + slot - ${BLOCK + 2}u;
+    return select(NONE, part, part < block.stream.block_start * ${BLOCK}u + block.stream.part_count);
+  }
+  return nearest_styled(index, block.stream, slot == ${BLOCK + 5}u);
 }
 
-fn merge_state(left: f32, right: f32, left_cross: f32, right_cross: f32, h: u32, depth: u32) -> f32 {
-  let scale = min(depth, ${scaleBuckets - 1}u) * ${hidden}u + h;
-  let mixed = tanh(
-    left * weights[${offset("mergeOwnLeft")}u + scale] +
-    right * weights[${offset("mergeOwnRight")}u + scale] +
-    left_cross * weights[${offset("mergeCrossLeft")}u + scale] +
-    right_cross * weights[${offset("mergeCrossRight")}u + scale] +
-    weights[${offset("mergeBias")}u + scale]
-  );
-  let boundary = select(right, left, h < ${hidden / 2}u);
-  return (mixed + boundary) * 0.5;
+fn load_states(block: Block, lane: u32) {
+  for (var at = lane; at < block.part_count * ${QUADS}u; at += ${LANES}u) {
+    states[at] = leaf_states[block.part_start * ${QUADS}u + at];
+  }
+  workgroupBarrier();
 }
 
+// Turns the block's states into how each part moves a running state s: s += gate * (target - s). The
+// gate is the sigmoid's distance from one, because 16 bits hold a small number more precisely than one
+// close to one. local_tree gets the gates, then the targets.
+fn find_updates(part_count: u32, lane: u32) {
+  // Each thread computes four channels for two parts, so every weight load serves both.
+  let first = lane / ${QUADS}u * ${QUADS * 2}u;
+  let second = first + ${QUADS}u;
+  let q = lane % ${QUADS}u;
+  if (first < part_count * ${QUADS}u) {
+    var first_input = vec4<f32>();
+    var second_input = vec4<f32>();
+    var first_gate = vec4<f32>();
+    var second_gate = vec4<f32>();
+    for (var c = 0u; c < ${QUADS}u; c++) {
+      let input = tile(STATE_INPUT + q * ${QUADS}u + c);
+      let gate = tile(STATE_GATE + q * ${QUADS}u + c);
+      let first_state = load_unit(states[first + c]);
+      let second_state = load_unit(states[second + c]);
+      first_input += apply(input, first_state);
+      second_input += apply(input, second_state);
+      first_gate += apply(gate, first_state);
+      second_gate += apply(gate, second_state);
+    }
+    let input_bias = vectors[STATE_INPUT_BIAS + q];
+    let gate_bias = vectors[STATE_GATE_BIAS + q];
+    local_tree[${BLOCK * QUADS}u + first + q] = store(tanh(first_input * STATE_INPUT_SCALE + input_bias));
+    local_tree[${BLOCK * QUADS}u + second + q] = store(tanh(second_input * STATE_INPUT_SCALE + input_bias));
+    local_tree[first + q] = store(sigmoid(-first_gate * STATE_GATE_SCALE - gate_bias));
+    local_tree[second + q] = store(sigmoid(-second_gate * STATE_GATE_SCALE - gate_bias));
+  }
+  workgroupBarrier();
+}
+
+// Moves a running state past a part.
+fn move_state(state: vec4<f32>, at: u32) -> vec4<f32> {
+  return state + load(local_tree[at]) * (load(local_tree[${BLOCK * QUADS}u + at]) - state);
+}
+
+// Finds each part's local state, from a five-part window and the nearest styled part on either side.
+@compute @workgroup_size(${LANES})
+fn local_states(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+  let index = flat_group(group);
+  if (index >= block_total()) { return; }
+  let block = load_block(index);
+  // Each thread sums half the channels of a part.
+  if (lane < ${(BLOCK + 6) * 2}u) {
+    let part = raw_part(lane / 2u, index, block);
+    // Slots without a part stay zero, as workgroup memory starts out.
+    if (part != NONE) { embed(part, lane / 2u, lane % 2u); }
+  }
+  workgroupBarrier();
+  // Each thread computes half the channels of a part.
+  if (lane < block.part_count * 2u) {
+    let part = lane / 2u;
+    let q = lane % 2u * 4u;
+    ${four.map((i) => `var sum${i} = vec4<f32>();`).join(" ")}
+    for (var d = 0u; d < 5u; d++) {
+      var slot = part + d - 2u;
+      if (part + d < 2u) { slot = ${BLOCK}u + part + d; }
+      else if (slot >= block.part_count) { slot += ${BLOCK + 2}u - block.part_count; }
+      let at = slot * ${QUADS}u + q;
+      let scale = LOCAL_OFFSET_SCALE + d * ${QUADS}u + q;
+      ${four.map((i) => `sum${i} += load(local_tree[at + ${i}u]) * vectors[scale + ${i}u];`).join("\n      ")}
+    }
+    let before = block.styled_parts & ((1u << part) - 1u);
+    let after = block.styled_parts & ~((2u << part) - 1u);
+    let previous = select(firstLeadingBit(before), ${BLOCK + 4}u, before == 0u) * ${QUADS}u + q;
+    let next = select(firstTrailingBit(after), ${BLOCK + 5}u, after == 0u) * ${QUADS}u + q;
+    let at = part * ${QUADS}u + q;
+    ${four.map((i) => `{
+      sum${i} += load(local_tree[previous + ${i}u]) * vectors[LOCAL_NONSPACE_SCALE + q + ${i}u] +
+        load(local_tree[next + ${i}u]) * vectors[LOCAL_NONSPACE_SCALE + ${QUADS + i}u + q];
+      leaf_states[block.part_start * ${QUADS}u + at + ${i}u] =
+        store_unit(tanh(sum${i} * FEATURE_EMBEDDING_SCALE + vectors[LEAF_BIAS + q + ${i}u]));
+    }`).join("\n    ")}
+  }
+}
+
+// Reduces each block to one affine step in either direction: state * keep + sum.
+@compute @workgroup_size(${LANES})
+fn scan_blocks(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+  let index = flat_group(group);
+  if (index >= block_total()) { return; }
+  let block = load_block(index);
+  load_states(block, lane);
+  find_updates(block.part_count, lane);
+  // Each direction takes the block in two halves. The states' memory is free for their results.
+  let q = lane % ${QUADS}u;
+  let half = lane / ${QUADS}u;
+  if (lane < ${QUADS * 4}u) {
+    let begin = half % 2u * ${BLOCK / 2}u;
+    let end = min(begin + ${BLOCK / 2}u, block.part_count);
+    var keep = vec4<f32>(1.0);
+    var state = vec4<f32>();
+    for (var i = begin; i < end; i++) {
+      let at = select(i, begin + end - 1u - i, half >= 2u) * ${QUADS}u + q;
+      keep -= keep * load(local_tree[at]);
+      state = move_state(state, at);
+    }
+    let bits = bitcast<vec4<u32>>(state);
+    states[lane * 2u] = bits.xy;
+    states[lane * 2u + 1u] = bits.zw;
+    // Both directions keep the same share.
+    if (half < 2u) {
+      let keep_bits = bitcast<vec4<u32>>(keep);
+      states[${BLOCK * QUADS}u + lane * 2u] = keep_bits.xy;
+      states[${BLOCK * QUADS + 1}u + lane * 2u] = keep_bits.zw;
+    }
+  }
+  workgroupBarrier();
+  if (lane < ${QUADS}u) {
+    let first_keep = half_result(states[${BLOCK * QUADS}u + q * 2u], states[${BLOCK * QUADS + 1}u + q * 2u]);
+    let second_keep = half_result(states[${(BLOCK + 2) * QUADS}u + q * 2u], states[${(BLOCK + 2) * QUADS + 1}u + q * 2u]);
+    ${["first", "second", "last", "early"].map((name, i) => `let ${name} = half_result(states[${i * QUADS * 2}u + q * 2u], states[${i * QUADS * 2}u + q * 2u + 1u]);`).join("\n    ")}
+    let out = (index * ${QUADS}u + q) * 4u;
+    scratch[out] = first_keep * second_keep;
+    scratch[out + 1u] = second_keep * first + second;
+    scratch[out + 2u] = first_keep * early + last;
+  }
+}
+fn half_result(low: vec2<u32>, high: vec2<u32>) -> vec4<f32> { return bitcast<vec4<f32>>(vec4<u32>(low, high)); }
+
+fn scan_slot(stream: TreeStream, position: u32, reverse: u32, q: u32) -> u32 {
+  return ((stream.block_start + select(position, stream.block_count - 1u - position, reverse == 1u)) * ${QUADS}u + q) * 4u;
+}
+
+// Replaces each block's sums with the states that reach the block. One workgroup for each direction of
+// a stream takes 32 runs of blocks at a time: it reduces each run, scans the runs, and then walks each
+// run again with the state that reaches it.
+@compute @workgroup_size(${BLOCK * QUADS})
+fn scan_prefixes(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+  let index = flat_group(group);
+  if (index >= params.stream_count * 2u) { return; }
+  let stream = streams[index / 2u];
+  let reverse = index & 1u;
+  let q = lane % ${QUADS}u;
+  let row = lane / ${QUADS}u;
+  let run = clamp((stream.block_count + ${BLOCK - 1}u) / ${BLOCK}u, 1u, ${MAX_RUN}u);
+  var carry = vec4<f32>();
+  for (var chunk = 0u; chunk < stream.block_count; chunk += ${BLOCK}u * run) {
+    let begin = chunk + row * run;
+    let to = min(begin + run, stream.block_count);
+    var keep = vec4<f32>(1.0);
+    var sum = vec4<f32>();
+    // Reads four blocks at a time, so their loads overlap.
+    for (var position = begin; position < to; position += 1u) {
+      ${[0].map((i) => `let at${i} = scan_slot(stream, position + ${i}u, reverse, q);
+      let keep${i} = scratch[at${i}];
+      let sum${i} = scratch[at${i} + 1u + reverse];`).join("\n      ")}
+      ${[0].map((i) => `if (position + ${i}u < to) { sum = keep${i} * sum + sum${i}; keep *= keep${i}; }`).join("\n      ")}
+    }
+    scan_keep[lane] = keep;
+    scan_sum[lane] = sum;
+    for (var step = 1u; step < ${BLOCK}u; step *= 2u) {
+      workgroupBarrier();
+      var previous_keep = vec4<f32>(1.0);
+      var previous_sum = vec4<f32>();
+      if (row >= step) { previous_keep = scan_keep[lane - step * ${QUADS}u]; previous_sum = scan_sum[lane - step * ${QUADS}u]; }
+      workgroupBarrier();
+      sum += keep * previous_sum;
+      keep *= previous_keep;
+      scan_keep[lane] = keep;
+      scan_sum[lane] = sum;
+    }
+    workgroupBarrier();
+    var state = carry;
+    if (row > 0u) { state = scan_keep[lane - ${QUADS}u] * carry + scan_sum[lane - ${QUADS}u]; }
+    for (var position = begin; position < to; position += 1u) {
+      ${[0].map((i) => `let at${i} = scan_slot(stream, position + ${i}u, reverse, q);
+      let keep${i} = scratch[at${i}];
+      let sum${i} = scratch[at${i} + 1u + reverse];`).join("\n      ")}
+      ${[0].map((i) => `if (position + ${i}u < to) { scratch[at${i} + 1u + reverse] = state; state = keep${i} * state + sum${i}; }`).join("\n      ")}
+    }
+    let last = ${(BLOCK - 1) * QUADS}u + q;
+    carry = scan_keep[last] * carry + scan_sum[last];
+    workgroupBarrier();
+  }
+}
+
+// Runs the incoming states through each block, and mixes them into its leaves.
+@compute @workgroup_size(${LANES})
+fn mix_states(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+  let index = flat_group(group);
+  if (index >= block_total()) { return; }
+  let block = load_block(index);
+  let first_leaf = block.part_start * ${QUADS}u;
+  load_states(block, lane);
+  find_updates(block.part_count, lane);
+  let q = lane % ${QUADS}u;
+  // Each part's forward states come first in states, and then its backward ones.
+  if (lane < ${QUADS * 2}u) {
+    let reverse = lane / ${QUADS}u;
+    var state = scratch[(index * ${QUADS}u + q) * 4u + 1u + reverse];
+    for (var i = 0u; i < block.part_count; i++) {
+      let at = select(i, block.part_count - 1u - i, reverse == 1u) * ${QUADS}u + q;
+      state = move_state(state, at);
+      states[reverse * ${BLOCK * QUADS}u + at] = store(state);
+    }
+  }
+  workgroupBarrier();
+  let first = lane / ${QUADS}u * ${QUADS * 2}u;
+  let second = first + ${QUADS}u;
+  if (first < block.part_count * ${QUADS}u) {
+    var first_sum = vec4<f32>();
+    var second_sum = vec4<f32>();
+    for (var c = 0u; c < ${QUADS}u; c++) {
+      let forward = tile(STATE_MIX + q * ${QUADS * 2}u + c);
+      let backward = tile(STATE_MIX + q * ${QUADS * 2}u + ${QUADS}u + c);
+      first_sum += apply(forward, load(states[first + c])) + apply(backward, load(states[${BLOCK * QUADS}u + first + c]));
+      second_sum += apply(forward, load(states[second + c])) + apply(backward, load(states[${BLOCK * QUADS}u + second + c]));
+    }
+    let bias = vectors[STATE_MIX_BIAS + q];
+    let first_result = store(tanh(first_sum * STATE_MIX_SCALE + load_unit(leaf_states[first_leaf + first + q]) + bias));
+    leaf_states[first_leaf + first + q] = first_result;
+    if (second < block.part_count * ${QUADS}u) {
+      let second_result = store(tanh(second_sum * STATE_MIX_SCALE + load_unit(leaf_states[first_leaf + second + q]) + bias));
+      leaf_states[first_leaf + second + q] = second_result;
+    }
+  }
+}
+
+// Channel h mixes with channel h ^ 2^depth: inside a vector at the first two depths, else in another, and
+// from depth ${Math.log2(HIDDEN) - 1} on always half the channels away.
+fn partner_quad(q: u32, depth: u32) -> u32 { return q ^ ((1u << min(depth, ${Math.log2(HIDDEN) - 1}u)) >> 2u); }
+fn partner_order(value: vec4<f32>, depth: u32) -> vec4<f32> {
+  if (depth == 0u) { return value.yxwz; }
+  if (depth == 1u) { return value.zwxy; }
+  return value;
+}
+fn local_cross(node: u32, q: u32, depth: u32) -> vec4<f32> {
+  return partner_order(load(local_tree[node * ${QUADS}u + partner_quad(q, depth)]), depth);
+}
+// Above the blocks, depth is at least 5, so the partner is always half the channels away.
+fn global_cross(node: u32, q: u32) -> vec4<f32> { return load(tree_up_states[node * ${QUADS}u + (q ^ ${QUADS / 2}u)]); }
+
+struct MergeWeights { own_left: vec4<f32>, own_right: vec4<f32>, cross_left: vec4<f32>, cross_right: vec4<f32>, bias: vec4<f32>, }
+fn merge_weights(q: u32, depth: u32) -> MergeWeights {
+  let scale = min(depth, ${scaleBuckets - 1}u) * ${QUADS}u + q;
+  return MergeWeights(vectors[MERGE_OWN_LEFT + scale], vectors[MERGE_OWN_RIGHT + scale],
+    vectors[MERGE_CROSS_LEFT + scale], vectors[MERGE_CROSS_RIGHT + scale], vectors[MERGE_BIAS + scale]);
+}
+fn merge_state(w: MergeWeights, left: vec4<f32>, right: vec4<f32>, left_cross: vec4<f32>, right_cross: vec4<f32>, q: u32) -> vec4<f32> {
+  let mixed = tanh(left * w.own_left + right * w.own_right + left_cross * w.cross_left + right_cross * w.cross_right + w.bias);
+  return (mixed + select(right, left, q < ${QUADS / 2}u)) * 0.5;
+}
+
+struct DescendWeights {
+  own_parent: vec4<f32>, own_self: vec4<f32>, own_sibling: vec4<f32>,
+  cross_parent: vec4<f32>, cross_self: vec4<f32>, cross_sibling: vec4<f32>,
+  left_bias: vec4<f32>, right_bias: vec4<f32>, skip: vec4<f32>,
+}
+fn descend_weights(q: u32, depth: u32) -> DescendWeights {
+  let scale = min(depth, ${scaleBuckets - 1}u) * ${QUADS}u + q;
+  return DescendWeights(vectors[DOWN_OWN_PARENT + scale], vectors[DOWN_OWN_SELF + scale], vectors[DOWN_OWN_SIBLING + scale],
+    vectors[DOWN_CROSS_PARENT + scale], vectors[DOWN_CROSS_SELF + scale], vectors[DOWN_CROSS_SIBLING + scale],
+    vectors[DOWN_LEFT_BIAS + scale], vectors[DOWN_RIGHT_BIAS + scale], sigmoid(vectors[DOWN_SKIP + scale]));
+}
 fn descend_state(
-  parent: f32, own: f32, sibling: f32,
-  parent_cross: f32, own_cross: f32, sibling_cross: f32,
-  h: u32, depth: u32, right: bool,
-) -> f32 {
-  let scale = min(depth, ${scaleBuckets - 1}u) * ${hidden}u + h;
-  let bias = select(weights[${offset("downLeftBias")}u + scale], weights[${offset("downRightBias")}u + scale], right);
+  w: DescendWeights, bias: vec4<f32>, parent: vec4<f32>, own: vec4<f32>, sibling: vec4<f32>,
+  parent_cross: vec4<f32>, own_cross: vec4<f32>, sibling_cross: vec4<f32>,
+) -> vec4<f32> {
   let mixed = tanh(
-    parent * weights[${offset("downOwnParent")}u + scale] +
-    own * weights[${offset("downOwnSelf")}u + scale] +
-    sibling * weights[${offset("downOwnSibling")}u + scale] +
-    parent_cross * weights[${offset("downCrossParent")}u + scale] +
-    own_cross * weights[${offset("downCrossSelf")}u + scale] +
-    sibling_cross * weights[${offset("downCrossSibling")}u + scale] + bias
+    parent * w.own_parent + own * w.own_self + sibling * w.own_sibling +
+    parent_cross * w.cross_parent + own_cross * w.cross_self + sibling_cross * w.cross_sibling + bias
   );
-  let skip = sigmoid(weights[${offset("downSkip")}u + scale]);
-  return parent * skip + mixed * (1.0 - skip);
+  return mix(mixed, parent, w.skip);
 }
 
-// Leaves each block part's local state in hybrid_work[part * hidden + h].x
-// and its affine scan pair in .y and .z.
-// The scan and mix passes both recompute it instead of round-tripping
-// token_count * hidden f32 values through a storage buffer. Each part's raw
-// embedding is computed once into .w and shared by its five-part windows and
-// nonspace-neighbor lookups; the arithmetic order is unchanged.
-fn load_local_states(index: u32, block: TreeBlock, stream: TreeStream, lane_index: u32) {
-  let h = lane_index & ${hidden - 1}u;
-  let token_lane = lane_index >> 5u;
-  if (lane_index < block.part_count) {
-    let token = block.part_start + lane_index;
-    var previous = hybrid_neighbors[index].y;
-    var next = hybrid_neighbors[index].x;
-    for (var i = token; i > block.part_start; i--) {
-      let kind = features[(i - 1u) * 2u] & 3u;
-      if (kind != 1u && kind != 2u) { previous = i - 1u; break; }
-    }
-    for (var i = token + 1u; i < block.part_start + block.part_count; i++) {
-      let kind = features[i * 2u] & 3u;
-      if (kind != 1u && kind != 2u) { next = i; break; }
-    }
-    hybrid_work[lane_index * ${hidden}u].y = bitcast<f32>(previous);
-    hybrid_work[lane_index * ${hidden}u].z = bitcast<f32>(next);
-  }
-  // A vector-component store may rewrite the whole vec4, so the .yz neighbor
-  // stores and the .w cache stores to the same element need separate phases.
+// Fills local_tree from up to ${BLOCK} nodes at node ${BLOCK - 1} to their root at node 0. The nodes are the parts of a
+// block, or the top of a stream's tree, base levels above its parts.
+fn climb(part_count: u32, lane: u32, base: u32) {
   workgroupBarrier();
-  let end = stream.part_start + stream.part_count;
-  for (var i = token_lane; i < block.part_count; i += ${LOCAL_TOKEN_LANES}u) {
-    hybrid_work[i * ${hidden}u + h].w = raw_state(block.part_start + i, stream.part_start, end, h);
-  }
-  workgroupBarrier();
-  for (var i = token_lane; i < block.part_count; i += ${LOCAL_TOKEN_LANES}u) {
-    hybrid_work[i * ${hidden}u + h].x = local_state(block.part_start + i, block, h, stream.part_start, end,
-      hybrid_work[i * ${hidden}u].yz);
-  }
-  workgroupBarrier();
-  for (var i = token_lane; i < block.part_count; i += ${LOCAL_TOKEN_LANES}u) {
-    let pair = affine_at(i, h);
-    hybrid_work[i * ${hidden}u + h].y = pair.x;
-    hybrid_work[i * ${hidden}u + h].z = pair.y;
-  }
-  workgroupBarrier();
-}
-
-@compute @workgroup_size(64)
-fn hybrid_neighbor_blocks(@builtin(global_invocation_id) id: vec3<u32>) {
-  let index = flat_id(id);
-  if (index >= params.block_count) { return; }
-  let block = blocks[index];
-  var first = 0xffffffffu;
-  var last = 0xffffffffu;
-  for (var i = 0u; i < block.part_count; i++) {
-    let token = block.part_start + i;
-    let kind = features[token * 2u] & 3u;
-    if (kind != 1u && kind != 2u) {
-      if (first == 0xffffffffu) { first = token; }
-      last = token;
-    }
-  }
-  hybrid_neighbors[index] = vec2<u32>(first, last);
-}
-
-// An exclusive max-scan over a stream's blocks. Forward, it leaves each block
-// the last nonspace part before it, stored as part + 1 so that zero means
-// "none". In reverse it leaves the first nonspace part after it, stored
-// bit-inverted so that "none" (0xffffffff) is zero and the nearest part is the
-// largest. Integer-only, so results match a serial walk.
-fn neighbor_prefix_scan(stream: TreeStream, lane: u32, reverse: bool) {
-  var carry = 0u;
-  for (var chunk = 0u; chunk < stream.block_count; chunk += ${NEIGHBOR_LANES}u) {
-    let valid = chunk + lane < stream.block_count;
-    let b = stream.block_start + select(chunk + lane, stream.block_count - 1u - chunk - lane, reverse);
-    var value = 0u;
-    if (valid) { value = select(hybrid_neighbors[b].y + 1u, ~hybrid_neighbors[b].x, reverse); }
-    neighbor_scan[lane] = value;
-    for (var step = 1u; step < ${NEIGHBOR_LANES}u; step = step << 1u) {
-      workgroupBarrier();
-      var previous = 0u;
-      if (lane >= step) { previous = neighbor_scan[lane - step]; }
-      workgroupBarrier();
-      value = max(value, previous);
-      neighbor_scan[lane] = value;
+  var width = ${BLOCK / 2}u;
+  var valid = part_count;
+  for (var depth = 0u; depth < ${Math.log2(BLOCK)}u; depth++) {
+    let q = lane % ${QUADS}u;
+    let weights = merge_weights(q, base + depth);
+    for (var at = lane; at < width * ${QUADS}u; at += ${LANES}u) {
+      let child = at / ${QUADS}u * 2u;
+      let left = width * 2u - 1u + child;
+      var merged = vec4<f32>();
+      if (child < valid) {
+        merged = load(local_tree[left * ${QUADS}u + q]);
+        if (child + 1u < valid) {
+          merged = merge_state(weights, merged, load(local_tree[(left + 1u) * ${QUADS}u + q]),
+            local_cross(left, q, base + depth), local_cross(left + 1u, q, base + depth), q);
+        }
+      }
+      local_tree[(width - 1u) * ${QUADS}u + at] = store(merged);
     }
     workgroupBarrier();
-    var before = carry;
-    if (lane > 0u) { before = max(carry, neighbor_scan[lane - 1u]); }
-    if (valid) {
-      if (reverse) { hybrid_neighbors[b].x = ~before; } else { hybrid_neighbors[b].y = before - 1u; }
-    }
-    carry = max(carry, neighbor_scan[${NEIGHBOR_LANES - 1}u]);
-    workgroupBarrier();
+    width /= 2u;
+    valid = (valid + 1u) / 2u;
   }
 }
 
-// One workgroup per stream gives each block its nearest nonspace parts outside it.
-@compute @workgroup_size(${NEIGHBOR_LANES})
-fn hybrid_neighbor_prefixes(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
+// Descends from the first state in states to the nodes that climb() started from, and leaves them in the
+// second half of states.
+// The way down has a tree of its own, because a level reads its own nodes on the way up. The halves of
+// states hold its levels in turn.
+fn descend(part_count: u32, lane: u32, base: u32) {
+  workgroupBarrier();
+  let q = lane % ${QUADS}u;
+  let row = lane / ${QUADS}u;
+  // A thread computes both children of a node.
+  let child = row * 2u;
+  var depth = ${Math.log2(BLOCK) - 1}u;
+  var above = 0u;
+  for (var width = 1u; width < ${BLOCK}u; width *= 2u) {
+    let below = ${BLOCK * QUADS}u - above;
+    let child_span = ${BLOCK / 2}u / width;
+    let valid = (part_count + child_span - 1u) / child_span;
+    if (child < valid) {
+      let partner = partner_quad(q, base + depth);
+      let own = (width * 2u - 1u + child) * ${QUADS}u;
+      let parent = load_unit(states[above + row * ${QUADS}u + q]);
+      var first = parent;
+      var second = parent;
+      if (child + 1u < valid) {
+        let weights = descend_weights(q, base + depth);
+        let parent_cross = partner_order(load_unit(states[above + row * ${QUADS}u + partner]), base + depth);
+        let left = load(local_tree[own + q]);
+        let right = load(local_tree[own + ${QUADS}u + q]);
+        let left_cross = partner_order(load(local_tree[own + partner]), base + depth);
+        let right_cross = partner_order(load(local_tree[own + ${QUADS}u + partner]), base + depth);
+        first = descend_state(weights, weights.left_bias, parent, left, right, parent_cross, left_cross, right_cross);
+        second = descend_state(weights, weights.right_bias, parent, right, left, parent_cross, right_cross, left_cross);
+      }
+      let at = child * ${QUADS}u + q;
+      states[below + at] = store_unit(first);
+      states[below + at + ${QUADS}u] = store_unit(second);
+    }
+    workgroupBarrier();
+    above = below;
+    depth--;
+  }
+}
+
+// Climbs from the block roots of a stream to the root of the stream, then descends again. The top ${BLOCK}
+// nodes are done in workgroup memory, like a block.
+@compute @workgroup_size(256)
+fn tree_global(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
   let index = flat_group(group);
   if (index >= params.stream_count) { return; }
   let stream = streams[index];
-  neighbor_prefix_scan(stream, local.x, false);
-  // A component store may rewrite the whole vec2; make the .y stores visible
-  // before other invocations store .x into the same elements.
-  storageBarrier(); workgroupBarrier();
-  neighbor_prefix_scan(stream, local.x, true);
-}
-
-@compute @workgroup_size(${hidden * LOCAL_TOKEN_LANES})
-fn hybrid_scan_blocks(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
-  let index = flat_group(group);
-  if (index >= params.block_count) { return; }
-  let block = blocks[index];
-  let stream = streams[block.block_stream];
-  let h = local.x & ${hidden - 1}u;
-  let token_lane = local.x >> 5u;
-  load_local_states(index, block, stream, local.x);
-  if (token_lane == 0u) {
-    var forward = vec2<f32>(1.0, 0.0);
-    for (var i = 0u; i < block.part_count; i++) {
-      let value = hybrid_work[i * ${hidden}u + h];
-      forward = vec2<f32>(value.y * forward.x, value.y * forward.y + value.z);
-    }
-    var reverse = vec2<f32>(1.0, 0.0);
-    for (var i = block.part_count; i > 0u; i--) {
-      let value = hybrid_work[(i - 1u) * ${hidden}u + h];
-      reverse = vec2<f32>(value.y * reverse.x, value.y * reverse.y + value.z);
-    }
-    let at = (index * ${hidden}u + h) * 4u;
-    scratch[at] = forward.x;
-    scratch[at + 1u] = forward.y;
-    scratch[at + 2u] = reverse.x;
-    scratch[at + 3u] = reverse.y;
-  }
-}
-
-@compute @workgroup_size(${hidden * 8})
-fn hybrid_scan_prefixes(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
-  let index = flat_group(group);
-  let stream_index = index >> 2u;
-  if (stream_index >= params.stream_count) { return; }
-  let stream = streams[stream_index];
-  let lane = local.x & 31u;
-  let h = (index & 3u) * 8u + (local.x >> 5u);
-  var forward_carry = 0.0;
-  var reverse_carry = 0.0;
-  for (var chunk = 0u; chunk < stream.block_count; chunk += 32u) {
-    let forward_index = chunk + lane;
-    let reverse_index = stream.block_count - 1u - forward_index;
-    let valid = forward_index < stream.block_count;
-    let forward_at = ((stream.block_start + forward_index) * ${hidden}u + h) * 4u;
-    let reverse_at = ((stream.block_start + reverse_index) * ${hidden}u + h) * 4u;
-    var value = vec4<f32>(1.0, 0.0, 1.0, 0.0);
-    if (valid) {
-      value = vec4<f32>(scratch[forward_at], scratch[forward_at + 1u],
-        scratch[reverse_at + 2u], scratch[reverse_at + 3u]);
-    }
-    hybrid_work[local.x] = value;
-    for (var step = 1u; step < 32u; step = step << 1u) {
-      workgroupBarrier();
-      var previous = vec4<f32>(1.0, 0.0, 1.0, 0.0);
-      if (lane >= step) { previous = hybrid_work[local.x - step]; }
-      workgroupBarrier();
-      value = vec4<f32>(value.x * previous.x, value.x * previous.y + value.y,
-        value.z * previous.z, value.z * previous.w + value.w);
-      hybrid_work[local.x] = value;
-    }
-    workgroupBarrier();
-    var before = vec4<f32>(1.0, 0.0, 1.0, 0.0);
-    if (lane > 0u) { before = hybrid_work[local.x - 1u]; }
-    if (valid) {
-      scratch[forward_at + 1u] = before.x * forward_carry + before.y;
-      scratch[reverse_at + 3u] = before.z * reverse_carry + before.w;
-    }
-    let total = hybrid_work[local.x | 31u];
-    forward_carry = total.x * forward_carry + total.y;
-    reverse_carry = total.z * reverse_carry + total.w;
-    workgroupBarrier();
-  }
-}
-
-@compute @workgroup_size(${hidden * LOCAL_TOKEN_LANES})
-fn hybrid_mix_tree_up(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
-  let index = flat_group(group);
-  if (index >= params.block_count) { return; }
-  let block = blocks[index];
-  let stream = streams[block.block_stream];
-  let h = local.x & ${hidden - 1}u;
-  let token_lane = local.x >> 5u;
-  load_local_states(index, block, stream, local.x);
-  if (token_lane == 0u) {
-    let summary = (index * ${hidden}u + h) * 4u;
-    var state = scratch[summary + 1u];
-    for (var i = 0u; i < block.part_count; i++) {
-      let at = i * ${hidden}u + h;
-      let value = hybrid_work[at];
-      state = value.y * state + value.z;
-      hybrid_work[at].w = state;
-    }
-    state = scratch[summary + 3u];
-    for (var i = block.part_count; i > 0u; i--) {
-      let at = (i - 1u) * ${hidden}u + h;
-      let value = hybrid_work[at];
-      state = value.y * state + value.z;
-      hybrid_work[at].z = state;
-    }
-  }
-  workgroupBarrier();
-  for (var i = token_lane; i < block.part_count; i += ${LOCAL_TOKEN_LANES}u) {
-    let token = block.part_start + i;
-    // .x still holds this part's local state: later steps only write .y-.w.
-    var sum = hybrid_work[i * ${hidden}u + h].x + weights[${offset("stateMixBias")}u + h];
-    let column = ${offset("stateMix")}u + h;
-    for (var c = 0u; c < ${hidden}u; c++) {
-      let context = hybrid_work[i * ${hidden}u + c];
-      sum += context.w * weights[column + c * ${hidden}u] + context.z * weights[column + (${hidden}u + c) * ${hidden}u];
-    }
-    let leaf = ${quantize("tanh(sum)")};
-    hybrid_work[i * ${hidden}u + h].y = leaf;
-    leaf_states[token * ${hidden}u + h] = ${cast("leaf")};
-  }
-  workgroupBarrier();
-  var width = ${BLOCK}u;
-  var valid = block.part_count;
-  var depth = 0u;
-  loop {
-    if (width <= 1u) { break; }
-    let parent_width = width / 2u;
-    for (var parent = token_lane; parent < parent_width; parent += ${LOCAL_TOKEN_LANES}u) {
-      let child = parent * 2u;
-      var merged = 0.0;
-      if (child < valid) {
-        let left_at = child * ${hidden}u;
-        let input_y = (depth & 1u) == 0u;
-        let left = select(hybrid_work[left_at + h].x, hybrid_work[left_at + h].y, input_y);
-        merged = left;
-        if (child + 1u < valid) {
-          let right_at = (child + 1u) * ${hidden}u;
-          let partner = h ^ (1u << depth);
-          merged = merge_state(left,
-            select(hybrid_work[right_at + h].x, hybrid_work[right_at + h].y, input_y),
-            select(hybrid_work[left_at + partner].x, hybrid_work[left_at + partner].y, input_y),
-            select(hybrid_work[right_at + partner].x, hybrid_work[right_at + partner].y, input_y), h, depth);
-        }
-      }
-      if ((depth & 1u) == 0u) { hybrid_work[parent * ${hidden}u + h].x = merged; }
-      else { hybrid_work[parent * ${hidden}u + h].y = merged; }
-    }
-    workgroupBarrier();
-    width = parent_width;
-    valid = (valid + 1u) / 2u;
-    depth += 1u;
-  }
-  let node = stream.tree_offset + stream.tree_power - 1u + block.local_index;
-  if (token_lane == 0u) {
-    tree_up[node * ${hidden}u + h] = ${cast("hybrid_work[h].x")};
-  }
-}
-
-@compute @workgroup_size(${hidden * 8})
-fn tree_global(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
-  let stream_index = flat_group(group);
-  let h = local.x & ${hidden - 1}u;
-  let node_lane = local.x >> 5u;
-  if (stream_index >= params.stream_count) { return; }
-  let stream = streams[stream_index];
-  let leaf_base = stream.tree_offset + stream.tree_power - 1u;
-  for (var index = stream.block_count + node_lane; index < stream.tree_power; index += 8u) {
-    tree_up[(leaf_base + index) * ${hidden}u + h] = ${cast("0.0")};
-  }
-  storageBarrier(); workgroupBarrier();
-  var width = stream.tree_power;
+  let q = lane % ${QUADS}u;
+  let first_child = lane / ${QUADS}u * 2u;
   var valid = stream.block_count;
-  var depth = 5u;
-  loop {
-    if (width <= 1u) { break; }
-    let parent_width = width / 2u;
-    let parent_base = stream.tree_offset + parent_width - 1u;
-    let child_base = stream.tree_offset + width - 1u;
-    let partner = h ^ (1u << min(depth, ${partnerDepth}u));
-    for (var index = node_lane; index < parent_width; index += 8u) {
-      let child = index * 2u;
-      var value = 0.0;
-      if (child < valid) {
-        let left = ${read(`tree_up[(child_base + child) * ${hidden}u + h]`)};
-        value = left;
-        if (child + 1u < valid) {
-          value = merge_state(left, ${read(`tree_up[(child_base + child + 1u) * ${hidden}u + h]`)},
-            ${read(`tree_up[(child_base + child) * ${hidden}u + partner]`)},
-            ${read(`tree_up[(child_base + child + 1u) * ${hidden}u + partner]`)}, h, depth);
-        }
-      }
-      tree_up[(parent_base + index) * ${hidden}u + h] = ${cast("value")};
+  var depth = ${Math.log2(BLOCK)}u;
+  // Takes four nodes at a time, so their loads overlap.
+  for (var width = stream.tree_power / 2u; width >= ${BLOCK}u; width /= 2u) {
+    let weights = merge_weights(q, depth);
+    for (var child = first_child; child < valid; child += ${256 / QUADS * 2}u) {
+      ${[0].map((i) => `let left${i} = stream.tree_offset + width * 2u - 1u + child + ${i * 256 / QUADS * 2}u;
+      let first${i} = load(tree_up_states[left${i} * ${QUADS}u + q]);
+      let second${i} = load(tree_up_states[(left${i} + 1u) * ${QUADS}u + q]);
+      let first_cross${i} = global_cross(left${i}, q);
+      let second_cross${i} = global_cross(left${i} + 1u, q);`).join("\n      ")}
+      ${[0].map((i) => `if (child + ${i * 256 / QUADS * 2}u < valid) {
+        let merged = select(first${i}, merge_state(weights, first${i}, second${i}, first_cross${i}, second_cross${i}, q), child + ${i * 256 / QUADS * 2 + 1}u < valid);
+        tree_up_states[(stream.tree_offset + width - 1u + child / 2u + ${i * 256 / QUADS}u) * ${QUADS}u + q] = store(merged);
+      }`).join("\n      ")}
     }
     storageBarrier(); workgroupBarrier();
-    width = parent_width;
     valid = (valid + 1u) / 2u;
-    depth += 1u;
+    depth++;
   }
-  if (node_lane == 0u) {
-    scratch[stream.tree_offset * ${hidden}u + h] = ${quantize(read(`tree_up[stream.tree_offset * ${hidden}u + h]`))};
-  }
+  let top = (stream.tree_offset + min(stream.tree_power, ${BLOCK}u) - 1u) * ${QUADS}u;
+  if (lane < valid * ${QUADS}u) { local_tree[${(BLOCK - 1) * QUADS}u + lane] = tree_up_states[top + lane]; }
+  // Half of the threads are enough for these.
+  let tree_lane = select(lane, NONE, lane >= ${LANES}u);
+  climb(valid, tree_lane, depth);
+  if (lane < ${QUADS}u) { states[lane] = store_unit(load(local_tree[lane])); }
+  descend(valid, tree_lane, depth);
+  if (lane < valid * ${QUADS}u) { scratch[top + lane] = load_unit(states[${BLOCK * QUADS}u + lane]); }
   storageBarrier(); workgroupBarrier();
-  width = 1u;
-  var down_depth = 4u + (31u - countLeadingZeros(stream.tree_power));
-  loop {
-    if (width >= stream.tree_power) { break; }
-    let parent_base = stream.tree_offset + width - 1u;
-    let child_base = stream.tree_offset + width * 2u - 1u;
+  for (var width = ${BLOCK}u; width < stream.tree_power; width *= 2u) {
+    depth--;
+    let weights = descend_weights(q, depth);
     let child_span = stream.tree_power / (width * 2u);
-    let child_valid = (stream.block_count + child_span - 1u) / child_span;
-    for (var index = node_lane; index < width; index += 8u) {
-      let child = index * 2u;
-      if (child >= child_valid) { continue; }
-      let parent = scratch[(parent_base + index) * ${hidden}u + h];
-      let left = ${read(`tree_up[(child_base + child) * ${hidden}u + h]`)};
-      if (child + 1u < child_valid) {
-        let right = ${read(`tree_up[(child_base + child + 1u) * ${hidden}u + h]`)};
-        let partner = h ^ (1u << min(down_depth, ${partnerDepth}u));
-        let parent_cross = scratch[(parent_base + index) * ${hidden}u + partner];
-        let left_cross = ${read(`tree_up[(child_base + child) * ${hidden}u + partner]`)};
-        let right_cross = ${read(`tree_up[(child_base + child + 1u) * ${hidden}u + partner]`)};
-        scratch[(child_base + child) * ${hidden}u + h] = ${quantize("descend_state(parent, left, right, parent_cross, left_cross, right_cross, h, down_depth, false)")};
-        scratch[(child_base + child + 1u) * ${hidden}u + h] = ${quantize("descend_state(parent, right, left, parent_cross, right_cross, left_cross, h, down_depth, true)")};
-      } else {
-        scratch[(child_base + child) * ${hidden}u + h] = ${quantize("parent")};
-      }
+    valid = (stream.block_count + child_span - 1u) / child_span;
+    for (var child = first_child; child < valid; child += ${256 / QUADS * 2}u) {
+      ${[0].map((i) => `let node${i} = stream.tree_offset + width - 1u + child / 2u + ${i * 256 / QUADS}u;
+      let left${i} = stream.tree_offset + width * 2u - 1u + child + ${i * 256 / QUADS * 2}u;
+      let parent${i} = scratch[node${i} * ${QUADS}u + q];
+      let parent_cross${i} = scratch[node${i} * ${QUADS}u + (q ^ ${QUADS / 2}u)];
+      let first${i} = load(tree_up_states[left${i} * ${QUADS}u + q]);
+      let second${i} = load(tree_up_states[(left${i} + 1u) * ${QUADS}u + q]);
+      let first_cross${i} = global_cross(left${i}, q);
+      let second_cross${i} = global_cross(left${i} + 1u, q);`).join("\n      ")}
+      ${[0].map((i) => `if (child + ${i * 256 / QUADS * 2 + 1}u < valid) {
+        scratch[left${i} * ${QUADS}u + q] = descend_state(weights, weights.left_bias, parent${i}, first${i}, second${i}, parent_cross${i}, first_cross${i}, second_cross${i});
+        scratch[(left${i} + 1u) * ${QUADS}u + q] = descend_state(weights, weights.right_bias, parent${i}, second${i}, first${i}, parent_cross${i}, second_cross${i}, first_cross${i});
+      } else if (child + ${i * 256 / QUADS * 2}u < valid) { scratch[left${i} * ${QUADS}u + q] = parent${i}; }`).join("\n      ")}
     }
     storageBarrier(); workgroupBarrier();
-    width *= 2u;
-    down_depth = select(0u, down_depth - 1u, down_depth > 0u);
   }
 }
 
-@compute @workgroup_size(64)
-fn tree_down_classify(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
-  // Classification is dispatched in chunks of blocks; see runTree in gpu.js.
-  let block_index = params.first_block + flat_group(group);
-  if (block_index >= params.block_count) { return; }
-  let block = blocks[block_index];
-  let stream = streams[block.block_stream];
-  // Both halves of the workgroup share each tree level: a half takes alternate
-  // nodes, so a node's two children stay with the same 32 channel lanes.
-  let tree_channel = local.x % ${hidden}u;
-  let tree_half = local.x / ${hidden}u;
-  for (var part = tree_half; part < block.part_count; part += ${TREE_HALVES}u) {
-    local_tree[(${BLOCK - 1}u + part) * ${hidden}u + tree_channel] =
-      ${read(`leaf_states[(block.part_start + part) * ${hidden}u + tree_channel]`)};
+// Runs twice. Before tree_global, when params.chunk is NONE, it climbs from the leaves of every block to its
+// root. Later it climbs again in each chunk of blocks, because storing the nodes would take more memory,
+// and descends to the tree context of each part. One pass for both saves compiling another.
+@compute @workgroup_size(${LANES})
+fn tree_down(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+  let climbing = params.chunk == NONE;
+  let first_block = select(params.chunk * chunk_blocks(), 0u, climbing);
+  let index = first_block + flat_group(group);
+  if (index >= block_total() || (!climbing && index >= first_block + chunk_blocks())) { return; }
+  let block = load_block(index);
+  for (var at = lane; at < block.part_count * ${QUADS}u; at += ${LANES}u) {
+    local_tree[${(BLOCK - 1) * QUADS}u + at] = leaf_states[block.part_start * ${QUADS}u + at];
+  }
+  climb(block.part_count, lane, 0u);
+  let root = (block.stream.tree_offset + block.stream.tree_power - 1u + index - block.stream.block_start) * ${QUADS}u;
+  if (climbing) {
+    if (lane < ${QUADS}u) { tree_up_states[root + lane] = local_tree[lane]; }
+    return;
+  }
+  if (lane < ${QUADS}u) { states[lane] = store_unit(scratch[root + lane]); }
+  descend(block.part_count, lane, 0u);
+  let out = (index - first_block) * ${BLOCK * inputQuads}u;
+  let count = countOneBits(block.styled_parts);
+  for (var at = lane; at < block.part_count * ${QUADS * 2}u; at += ${LANES}u) {
+    let part = at / ${QUADS * 2}u;
+    if (((block.styled_parts >> part) & 1u) == 0u) { continue; }
+    let slot = countOneBits(block.styled_parts & ((1u << part) - 1u));
+    let q = at % ${QUADS}u;
+    var value = leaf_states[(block.part_start + part) * ${QUADS}u + q];
+    if ((at & ${QUADS}u) != 0u) { value = store(load_unit(states[${BLOCK * QUADS}u + part * ${QUADS}u + q])); }
+    local_tree[slot * ${QUADS * 2}u + at % ${QUADS * 2}u] = value;
+    contexts[out + slot * ${inputQuads}u + at % ${QUADS * 2}u] = value;
   }
   workgroupBarrier();
-  var width = ${BLOCK}u;
-  var valid = block.part_count;
-  var depth = 0u;
-  loop {
-    if (width <= 1u) { break; }
-    let parent_width = width / 2u;
-    let parent_base = parent_width - 1u;
-    let child_base = width - 1u;
-    {
-      for (var parent = tree_half; parent < parent_width; parent += ${TREE_HALVES}u) {
-        let child = parent * 2u;
-        var merged = 0.0;
-        if (child < valid) {
-          let left = local_tree[(child_base + child) * ${hidden}u + tree_channel];
-          merged = left;
-          if (child + 1u < valid) {
-            let partner = tree_channel ^ (1u << depth);
-            merged = merge_state(left, local_tree[(child_base + child + 1u) * ${hidden}u + tree_channel],
-              local_tree[(child_base + child) * ${hidden}u + partner],
-              local_tree[(child_base + child + 1u) * ${hidden}u + partner], tree_channel, depth);
-          }
-        }
-        local_tree[(parent_base + parent) * ${hidden}u + tree_channel] = merged;
-      }
-    }
-    workgroupBarrier();
-    width = parent_width;
-    valid = (valid + 1u) / 2u;
-    depth += 1u;
+  for (var task = lane; task < count * ${auxiliary / 4}u; task += ${LANES}u) {
+    let slot = task / ${auxiliary / 4}u;
+    let q = task % ${auxiliary / 4}u;
+    var value = vec4<f32>();
+    for (var c = 0u; c < ${QUADS * 2}u; c++) { value += apply(tile(AUXILIARY_OUTPUT + q * ${QUADS * 2}u + c), load(local_tree[slot * ${QUADS * 2}u + c])); }
+    contexts[out + slot * ${inputQuads}u + ${QUADS * 2}u + q] = store(sigmoid(value * AUXILIARY_OUTPUT_SCALE + vectors[AUXILIARY_BIAS + q]));
   }
-  if (tree_half == 0u) {
-    let node = stream.tree_offset + stream.tree_power - 1u + block.local_index;
-    local_tree[tree_channel] = scratch[node * ${hidden}u + tree_channel];
-  }
-  workgroupBarrier();
-  width = 1u;
-  depth = 4u;
-  loop {
-    if (width >= ${BLOCK}u) { break; }
-    let parent_base = width - 1u;
-    let child_base = width * 2u - 1u;
-    let child_span = ${BLOCK}u / (width * 2u);
-    let child_valid = (block.part_count + child_span - 1u) / child_span;
-    {
-      for (var parent_index = tree_half; parent_index < width; parent_index += ${TREE_HALVES}u) {
-        let child = parent_index * 2u;
-        if (child >= child_valid) { continue; }
-        let parent = local_tree[(parent_base + parent_index) * ${hidden}u + tree_channel];
-        let left = local_tree[(child_base + child) * ${hidden}u + tree_channel];
-        if (child + 1u < child_valid) {
-          let right = local_tree[(child_base + child + 1u) * ${hidden}u + tree_channel];
-          let partner = tree_channel ^ (1u << depth);
-          let parent_cross = local_tree[(parent_base + parent_index) * ${hidden}u + partner];
-          let left_cross = local_tree[(child_base + child) * ${hidden}u + partner];
-          let right_cross = local_tree[(child_base + child + 1u) * ${hidden}u + partner];
-          local_tree[(child_base + child) * ${hidden}u + tree_channel] = descend_state(
-            parent, left, right, parent_cross, left_cross, right_cross, tree_channel, depth, false);
-          local_tree[(child_base + child + 1u) * ${hidden}u + tree_channel] = descend_state(
-            parent, right, left, parent_cross, right_cross, left_cross, tree_channel, depth, true);
-        } else {
-          local_tree[(child_base + child) * ${hidden}u + tree_channel] = parent;
-        }
-      }
-    }
-    workgroupBarrier();
-    width *= 2u;
-    depth = select(0u, depth - 1u, depth > 0u);
-  }
+}
 
-  // The classifier reads each part's tree context from local_tree and its leaf
-  // state from classifier_leaves, both in workgroup memory, instead of copying
-  // them into an array per thread.
-  let slot = local.x / ${CLASSIFIER_LANES}u;
-  let lane = local.x % ${CLASSIFIER_LANES}u;
-  for (var batch = 0u; batch < ${BLOCK / CLASSIFIER_TOKENS}u; batch++) {
-    let part = batch * ${CLASSIFIER_TOKENS}u + slot;
-    let token = block.part_start + part;
-    let token_valid = part < block.part_count;
-    let styled = styled_part(block, part);
-    for (var feature_channel = lane; styled && feature_channel < ${hidden}u; feature_channel += ${CLASSIFIER_LANES}u) {
-      classifier_leaves[slot * ${hidden}u + feature_channel] = ${read(`leaf_states[token * ${hidden}u + feature_channel]`)};
+// Classifies the block's styled parts. They are packed together first, so whitespace leaves few threads
+// idle. Its two arrays take all of the 16 KiB that WebGPU guarantees, so the inputs' array is used again
+// for the scores and for the labels.
+@compute @workgroup_size(${classifierLanes})
+fn classify(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+  let first_block = params.chunk * chunk_blocks();
+  let index = first_block + flat_group(group);
+  if (index >= min(block_total(), first_block + chunk_blocks())) { return; }
+  let block = load_block(index);
+  let count = countOneBits(block.styled_parts);
+  for (var at = lane; at < count * ${inputQuads}u; at += ${classifierLanes}u) {
+    classifier_inputs[at] = contexts[(index - first_block) * ${BLOCK * inputQuads}u + at];
+  }
+  workgroupBarrier();
+  for (var task = lane; task < (count + ${SHARED - 1}u) / ${SHARED}u * ${unitQuads}u; task += ${classifierLanes}u) {
+    let q = task % ${unitQuads}u;
+    let slot = task / ${unitQuads}u * ${SHARED}u;
+    let input = slot * ${inputQuads}u;
+    ${eight.map((i) => `var sum${i} = vec4<f32>();`).join("\n    ")}
+    for (var c = 0u; c < ${inputQuads}u; c++) {
+      let weights = tile(CLASSIFIER_INPUT + q * ${inputQuads}u + c);
+      ${eight.map((i) => `sum${i} += apply(weights, load(classifier_inputs[input + ${i * inputQuads}u + c]));`).join("\n      ")}
     }
-    workgroupBarrier();
-    let leaf = slot * ${hidden}u;
-    let context = (${BLOCK - 1}u + part) * ${hidden}u;
-    for (var q = lane; styled && q < ${auxiliary / 4}u; q += ${CLASSIFIER_LANES}u) {
-      var value = weights4[${offset("auxiliaryBias") / 4}u + q];
-      let row = ${offset("auxiliaryOutput") / 4}u + q * ${hidden * 2}u;
-      for (var feature_channel = 0u; feature_channel < ${hidden}u; feature_channel++) {
-        value += weights4[row + feature_channel] * classifier_leaves[leaf + feature_channel] +
-          weights4[row + ${hidden}u + feature_channel] * ${quantize("local_tree[context + feature_channel]")};
-      }
-      let at = slot * ${auxiliary}u + q * 4u;
-      classifier_auxiliary[at] = sigmoid(value.x);
-      classifier_auxiliary[at + 1u] = sigmoid(value.y);
-      classifier_auxiliary[at + 2u] = sigmoid(value.z);
-      classifier_auxiliary[at + 3u] = sigmoid(value.w);
+    let at = slot * ${unitQuads}u + q;
+    let bias = vectors[CLASSIFIER_BIAS + q];
+    ${eight.map((i) => `classifier_units[at + ${i * unitQuads}u] = store(tanh(sum${i} * CLASSIFIER_INPUT_SCALE + bias));`).join("\n    ")}
+  }
+  workgroupBarrier();
+  for (var task = lane; task < count * ${scoreQuads}u; task += ${classifierLanes}u) {
+    let row = task % ${scoreQuads}u;
+    let slot = task / ${scoreQuads}u;
+    var score = vec4<f32>();
+    for (var c = 0u; c < ${unitQuads}u; c++) {
+      score += apply(tile(OUTPUT + row * ${unitQuads}u + c), load(classifier_units[slot * ${unitQuads}u + c]));
     }
-    workgroupBarrier();
-    // Each thread computes the same four units for two neighboring parts, so
-    // every weight load serves both. Each part keeps its arithmetic order.
-    let first_slot = local.x / ${CLASSIFIER_LANES * 2}u * 2u;
-    let first_part = batch * ${CLASSIFIER_TOKENS}u + first_slot;
-    let first_styled = styled_part(block, first_part);
-    let second_styled = styled_part(block, first_part + 1u);
-    for (var q = local.x % ${CLASSIFIER_LANES * 2}u; (first_styled || second_styled) && q < ${classifier / 4}u; q += ${CLASSIFIER_LANES * 2}u) {
-      var first = weights4[${offset("classifierBias") / 4}u + q];
-      var second = first;
-      let row = ${offset("classifierInput") / 4}u + q * ${hidden * 2 + auxiliary}u;
-      for (var feature_channel = 0u; feature_channel < ${hidden}u; feature_channel++) {
-        let leaf_weight = weights4[row + feature_channel];
-        let context_weight = weights4[row + ${hidden}u + feature_channel];
-        let first_leaf = first_slot * ${hidden}u + feature_channel;
-        let first_context = (${BLOCK - 1}u + first_part) * ${hidden}u + feature_channel;
-        first += leaf_weight * classifier_leaves[first_leaf] + context_weight * ${quantize("local_tree[first_context]")};
-        second += leaf_weight * classifier_leaves[first_leaf + ${hidden}u] +
-          context_weight * ${quantize(`local_tree[first_context + ${hidden}u]`)};
-      }
-      for (var a = 0u; a < ${auxiliary}u; a++) {
-        let weight = weights4[row + ${hidden * 2}u + a];
-        first += weight * classifier_auxiliary[first_slot * ${auxiliary}u + a];
-        second += weight * classifier_auxiliary[(first_slot + 1u) * ${auxiliary}u + a];
-      }
-      if (first_styled) { store_projected(first_slot * ${classifier}u + q * 4u, tanh(first)); }
-      if (second_styled) { store_projected((first_slot + 1u) * ${classifier}u + q * 4u, tanh(second)); }
+    score = score * OUTPUT_SCALE + vectors[OUTPUT_BIAS + row];
+    let at = slot * ${inputQuads}u + row * 2u;
+    classifier_inputs[at] = bitcast<vec2<u32>>(score.xy);
+    classifier_inputs[at + 1u] = bitcast<vec2<u32>>(score.zw);
+  }
+  workgroupBarrier();
+  // Whitespace is never classified and reports the top level.
+  var label = 240u;
+  let part = lane % ${BLOCK}u;
+  let is_part = lane < block.part_count;
+  if (is_part && ((block.styled_parts >> part) & 1u) == 1u) {
+    // The class needs four bits of its label byte. The other four carry the
+    // selected class's softmax probability in sixteenths, rounded down.
+    let at = countOneBits(block.styled_parts & ((1u << part) - 1u)) * ${inputQuads}u;
+    var scores: array<f32, ${outputs}>;
+    var selected = 0u;
+    for (var output = 0u; output < ${outputs}u; output++) {
+      scores[output] = bitcast<f32>(classifier_inputs[at + output / 2u][output & 1u]);
+      if (scores[output] > scores[selected]) { selected = output; }
     }
-    workgroupBarrier();
-    for (var output = lane; styled && output < ${outputs}u; output += ${CLASSIFIER_LANES}u) {
-      var score = weights[${offset("outputBias")}u + output];
-      for (var c = 0u; c < ${classifier}u; c++) {
-        score += weights[${offset("output")}u + c * ${outputs}u + output] *
-          classifier_projected[slot * ${classifier}u + c];
-      }
-      classifier_scores[slot * ${outputs}u + output] = score;
-    }
-    workgroupBarrier();
-    if (lane == 0u && token_valid) {
-      var selected = 0u;
-      // The class needs four bits of its label byte. The other four carry the
-      // selected class's softmax probability in sixteenths, rounded down;
-      // whitespace is never classified and reports the top level.
-      var level = 15u;
-      if (styled) {
-        var selected_score = classifier_scores[slot * ${outputs}u];
-        for (var output = 1u; output < ${outputs}u; output++) {
-          let score = classifier_scores[slot * ${outputs}u + output];
-          if (score > selected_score) { selected_score = score; selected = output; }
-        }
-        var total = 0.0;
-        for (var output = 0u; output < ${outputs}u; output++) {
-          total += exp(classifier_scores[slot * ${outputs}u + output] - selected_score);
-        }
-        level = min(15u, u32(16.0 / total));
-      }
-      let ignored = atomicOr(&labels[token / 4u], (selected | (level << 4u)) << ((token & 3u) * 8u));
-    }
-    workgroupBarrier();
+    var total = 0.0;
+    for (var output = 0u; output < ${outputs}u; output++) { total += exp(scores[output] - scores[selected]); }
+    label = selected | (min(15u, u32(16.0 / total)) << 4u);
+  }
+  workgroupBarrier();
+  if (is_part) { classifier_inputs[lane].x = label; }
+  workgroupBarrier();
+  if (lane < ${BLOCK / 4}u) {
+    labels[(index - first_block) * ${BLOCK / 4}u + lane] = classifier_inputs[lane * 4u].x | (classifier_inputs[lane * 4u + 1u].x << 8u) |
+      (classifier_inputs[lane * 4u + 2u].x << 16u) | (classifier_inputs[lane * 4u + 3u].x << 24u);
   }
 }
 `;
 }
+
+// The passes that find the parts of the sources and their features, exactly as prepare-tree.js does.
+const scanStages = (pairs) => `
+// A set high bit for each byte of value that is at least limit. Text bytes are below 128, or 255 between sources.
+fn at_least(value: u32, limit: u32) -> u32 { return (value | 0x80808080u) - limit * 0x01010101u; }
+fn within(value: u32, begin: u32, to: u32) -> u32 { return at_least(value, begin) & ~at_least(value, to) & 0x80808080u; }
+// High bits for word characters, horizontal whitespace, newlines and carriage returns among four code units.
+fn kinds(value: u32) -> vec4<u32> {
+  let line_feed = within(value, 10u, 11u);
+  let carriage_return = within(value, 13u, 14u);
+  return vec4<u32>(
+    within(value | 0x20202020u, 97u, 123u) | within(value, 48u, 58u) | within(value, 95u, 96u),
+    within(value, 32u, 33u) | (within(value, 9u, 13u) & ~line_feed), line_feed | carriage_return, carriage_return);
+}
+
+// Finds where parts start, and counts them.
+@compute @workgroup_size(${SEGMENT_WORDS})
+fn mark(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+  let segment = flat_group(group);
+  let word = segment * ${SEGMENT_WORDS}u + lane;
+  var bits = 0u;
+  if (word < params.words) {
+    // The four masks for 32 code units, and the last bits of the masks before them.
+    var masks = vec4<u32>();
+    var symbols = 0u;
+    for (var i = 0u; i < 8u; i++) {
+      let value = text[word * 8u + i];
+      let found = kinds(value);
+      masks |= (((found >> vec4<u32>(7u)) * 0x01020408u) >> vec4<u32>(24u)) << vec4<u32>(i * 4u);
+      symbols |= ((((~(found.x | found.y | found.z | value) & 0x80808080u) >> 7u) * 0x01020408u) >> 24u) << (i * 4u);
+    }
+    var before = vec4<u32>();
+    if (word > 0u) { before = kinds(text[word * 8u - 1u]) >> vec4<u32>(31u); }
+    before |= masks << vec4<u32>(1u);
+    // A line feed belongs to the carriage return before it.
+    bits = symbols | (masks.x & ~before.x) | (masks.y & ~before.y) | (masks.z & (masks.w | ~before.w));
+    starts[word] = bits;
+    // There are never more blocks than words, so this clears the table for describe().
+    atomicStore(&block_table[word][0], 0u);
+  }
+  var sum = countOneBits(bits);
+  part_counts[lane] = sum;
+  for (var step = 1u; step < ${SEGMENT_WORDS}u; step *= 2u) {
+    workgroupBarrier();
+    var previous = 0u;
+    if (lane >= step) { previous = part_counts[lane - step]; }
+    workgroupBarrier();
+    sum += previous;
+    part_counts[lane] = sum;
+  }
+  if (word < params.words) { starts[params.words + word] = sum - countOneBits(bits); }
+  if (lane == ${SEGMENT_WORDS - 1}u) { segments[segment] = sum; }
+}
+
+fn parts_before(word: u32) -> u32 { return segments[word / ${SEGMENT_WORDS}u] + starts[params.words + word]; }
+
+// Adds up the counts, and lays out the blocks and the trees.
+@compute @workgroup_size(1)
+fn arrange() {
+  var total = 0u;
+  for (var segment = 0u; segment * ${SEGMENT_WORDS}u < params.words; segment++) {
+    let count = segments[segment];
+    segments[segment] = total;
+    total += count;
+  }
+  var block = 0u;
+  var node = 0u;
+  var first = 0u;
+  for (var index = 0u; index < params.stream_count; index++) {
+    var end = total;
+    if (index + 1u < params.stream_count) { end = parts_before(stream_table[index + 1u].text_start / 32u); }
+    let count = (end - first + ${BLOCK - 1}u) / ${BLOCK}u;
+    let power = 1u << (32u - countLeadingZeros(count - 1u));
+    stream_table[index].first_part = first;
+    stream_table[index].part_count = end - first;
+    stream_table[index].block_start = block;
+    stream_table[index].block_count = count;
+    stream_table[index].tree_offset = node;
+    stream_table[index].tree_power = power;
+    first = end;
+    block += count;
+    node += power * 2u - 1u;
+  }
+  // If the parts do not fit, the host makes room for them and starts again.
+  if (block > params.block_capacity) { block = 0u; }
+  let chunk = (block + params.chunk_count - 1u) / params.chunk_count;
+  dispatches = array<u32, 6>(min(block, WIDEST), (block + WIDEST - 1u) / WIDEST, 1u, chunk, 1u, 1u);
+}
+
+// The four words of text from near_start on, which describe() loads together.
+var<private> near: vec4<u32>;
+var<private> near_start: u32;
+fn text_word(index: u32) -> u32 {
+  if (index - near_start < 4u) { return near[index - near_start]; }
+  return text[index];
+}
+fn code_unit(at: u32) -> u32 { return (text_word(at / 4u) >> (at % 4u * 8u)) & 255u; }
+fn kind_of(code: u32) -> u32 {
+  if ((code | 32u) - 97u < 26u || code - 48u < 10u || code == 95u) { return 0u; }
+  if (code == 32u || code - 9u < 5u) { return select(1u, 2u, code == 10u || code == 13u); }
+  return 3u;
+}
+const PAIRS = array<u32, 16>(${pairs.join(", ")});
+fn pair_code(left: u32, right: u32) -> u32 {
+  let pair = (left << 8u) | right;
+  let slot = PAIRS[((pair * ${PAIR_HASH}u) >> 10u) & 15u];
+  return select(0u, slot & 15u, (slot >> 4u) == pair);
+}
+fn pair_hash(left: u32, right: u32) -> u32 { return 1u + (((left + 1u) * 131u) ^ right) % 31u; }
+
+// Computes the features of each part. There is a thread for each code unit, and those where no part starts
+// stop at once.
+@compute @workgroup_size(64)
+fn describe(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+  let begin = flat_group(group) * 64u + lane;
+  let word = begin / 32u;
+  if (word >= params.words) { return; }
+  let starting = starts[word];
+  let bit = begin % 32u;
+  if (((starting >> bit) & 1u) == 0u) { return; }
+  // From the code unit before the part, up to at least eleven after its start.
+  near_start = max(begin / 4u, 1u) - 1u;
+  near = vec4<u32>(text[near_start], text[near_start + 1u], text[near_start + 2u], text[near_start + 3u]);
+  // The last stream that starts at or before this word.
+  var low = 0u;
+  for (var high = params.stream_count; high - low > 1u;) {
+    let middle = (low + high) / 2u;
+    if (streams[middle].text_start <= word * 32u) { low = middle; } else { high = middle; }
+  }
+  let stream = streams[low];
+  let part = stream.block_start * ${BLOCK}u + parts_before(word) - stream.first_part +
+    countOneBits(starting & ((1u << bit) - 1u));
+  // The part ends where the next one starts, or the text does.
+  var next_word = word;
+  var next_bits = starting & (0xfffffffeu << bit);
+  while (next_bits == 0u && (next_word + 1u) * 32u < stream.text_end) { next_word++; next_bits = starts[next_word]; }
+  var end = stream.text_end;
+  if (next_bits != 0u) { end = min(end, next_word * 32u + firstTrailingBit(next_bits)); }
+  let first = code_unit(begin);
+  let last = code_unit(end - 1u);
+  let kind = kind_of(first);
+  var packed = kind | (min(7u, firstLeadingBit(end - begin)) << 2u) | (first << 5u) | (last << 12u);
+  var context = 0u;
+  if (kind == 0u) {
+    var hash = 2166136261u;
+    var second_hash = 0x9e3779b9u;
+    var codes = text_word(begin / 4u) >> (begin % 4u * 8u);
+    for (var at = begin; at < end; at++) {
+      if (at % 4u == 0u) { codes = text_word(at / 4u); }
+      let code = codes & 255u;
+      codes >>= 8u;
+      hash = (hash ^ code) * 16777619u;
+      second_hash = (second_hash ^ code) * 2246822519u;
+      if (code == 95u) { context |= 8u; } else if (code >= 97u) { context |= 1u; } else if (code >= 65u) { context |= 2u; } else { context |= 4u; }
+    }
+    packed |= (hash & 255u) << 19u;
+    context |= (second_hash & 127u) << 15u;
+  } else if (kind == 1u) {
+    for (var at = begin; at < end; at++) { if (code_unit(at) == 9u) { context |= 32u; } }
+  } else if (first == 92u) { context |= 64u; }
+  // A line's first part, or its first after whitespace.
+  var line_start = begin == stream.text_start;
+  if (!line_start) {
+    let previous = code_unit(begin - 1u);
+    let previous_kind = kind_of(previous);
+    if (kind == 3u || previous_kind == 3u) {
+      context |= pair_hash(previous, first) << 22u;
+      if (kind == previous_kind) { context |= pair_code(previous, first) << 7u; }
+    }
+    var at = begin - 1u;
+    if (previous_kind == 1u) { while (at > stream.text_start && kind_of(code_unit(at)) == 1u) { at--; } }
+    let before = kind_of(code_unit(at));
+    line_start = before == 2u || before == 1u;
+  }
+  if (line_start) { context |= 16u; }
+  if (end < stream.text_end) {
+    let next = code_unit(end);
+    let next_kind = kind_of(next);
+    if (kind == 3u || next_kind == 3u) {
+      context |= pair_hash(last, next) << 27u;
+      if (kind == next_kind) { context |= pair_code(last, next) << 11u; }
+    }
+  }
+  features[part] = vec2<u32>(packed, context);
+  if (kind == 0u || kind == 3u) {
+    let ignored = atomicOr(&block_table[part / ${BLOCK}u][0], 1u << (part % ${BLOCK}u));
+  }
+  if (part % ${BLOCK}u == 0u) { atomicStore(&block_table[part / ${BLOCK}u][1], low); }
+}
+`;
