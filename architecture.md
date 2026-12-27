@@ -102,20 +102,22 @@ The rewrite also removes a data race. The previous classify pass overwrote tree 
 
 Warm times are medians over 30 fresh workers per build of each worker's median call after two warm-ups, alternating builds, in headless Chrome 158 on an Apple M4 Pro. First calls were 7% to 48% shorter.
 
-On December 27, 2026, the scan of the source moved to the GPU, and the work was split so that the GPU starts earlier. The network and the weights are the same. Warm calls, in milliseconds, are medians over 30 fresh workers per build of each worker's median call after two warm-ups, alternating builds, in headless Chrome 159 on an Apple M4 Pro. The previous build ran twice as a control, and both results are given:
+On December 27, 2026, the scan of the source moved to the GPU, and the work was split so that the GPU starts earlier. The network and the weights are the same. Warm calls, in milliseconds, are medians over 30 fresh workers per build of each worker's median call after two warm-ups, with the three builds in rotation, in headless Chrome 159 on an Apple M4 Pro:
 
-| Input | Before | After |
-|---|---:|---:|
-| 10 copies of three.min.js | 109.6, 109.5 | 67.9 |
-| three.min.js | 13.2, 14.1 | 8.86 |
-| 35 files at once | 13.7, 13.2 | 7.16 |
-| Prisma, 101 KB | 2.43, 3.41 | 1.71 |
-| Visual Basic, 32 KB | 1.91, 1.97 | 1.14 |
-| CoffeeScript, 13 KB | 1.24, 1.22 | 1.15 |
-| TOML, 5 KB | 0.893, 0.882 | 0.835 |
-| GraphQL, 1 KB | 0.700, 0.695 | 0.680 |
+| Input | 0.0.7 | December 23 | December 27 |
+|---|---:|---:|---:|
+| 10 copies of three.min.js | 216.5 | 100 | 59.8 |
+| three.min.js | 23.3 | 11.8 | 7.89 |
+| 35 files at once | 16.9 | 12.2 | 6.46 |
+| Prisma, 101 KB | 4.61 | 4.09 | 1.56 |
+| Visual Basic, 32 KB | 3.84 | 1.92 | 1.83 |
+| CoffeeScript, 13 KB | 2.24 | 1.22 | 1.15 |
+| TOML, 5 KB | 1.40 | 0.890 | 0.835 |
+| GraphQL, 1 KB | 1.18 | 0.725 | 0.680 |
 
-First calls were 17% to 39% shorter with cached shaders, and 7% to 34% shorter when the shaders had to be compiled. The package grew from 25,030 to 27,345 bytes, and GPU allocation for the 10-copy input from 263 MiB to 304 MiB.
+Prisma and Visual Basic depend on the GPU's clock: in an earlier run the same two builds took 2.43 and 1.71 ms on Prisma, and 1.91 and 1.14 ms on Visual Basic.
+
+Compared with December 23, first calls were 13% to 39% shorter with cached shaders, and 3% to 32% shorter when the shaders had to be compiled. The package grew from 25,030 to 27,345 bytes, and GPU allocation for the 10-copy input from 263 MiB to 304 MiB.
 
 - Preparing the 10-copy input took the CPU 33 ms, during which the GPU was idle. Copying it to bytes takes 1.6 ms.
 - The CPU no longer knows how many parts there are. Batches of up to 65,536 code units dispatch the most workgroups they could need. Larger ones dispatch indirectly, with buffers for one block per 64 code units, and run again if that was too few.
@@ -125,7 +127,7 @@ First calls were 17% to 39% shorter with cached shaders, and 7% to 34% shorter w
 - No pass uses WGSL's matrix types. On Metal they add 12 ms to the compile time of every pass that does. Plain vector sums give the same labels.
 - The first batch runs its first passes while the others still compile.
 
-Over the same 7,084 files, 0.0046% of characters get another class than with the runtime before December 23, against 0.0053% for the previous build. Against the JS reference, on 2.7 million styled parts of 660 files, the new build differs in 153 and the previous one in 196. SwiftShader and the Apple GPU disagree in 4 of 2.4 million characters.
+Over the same 7,084 files, 0.0046% of characters get another class than with the runtime before December 23, against 0.0053% for the previous build. Against the JS reference, on 2.7 million styled parts of 660 files, the new build differs in 153, the previous one in 196, and 0.0.7 with FP16 in 113. SwiftShader and the Apple GPU disagree in 4 of 2.4 million characters.
 
 What remains is mostly arithmetic. On one copy of three.min.js the passes take about 5.0 of 5.8 ms once the GPU is at full clock, 2.1 of them in the classifier. Small inputs are bound by the round trip: one small dispatch with its readback takes about 0.3 ms, close to half of the GraphQL call.
 
