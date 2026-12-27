@@ -1,0 +1,14 @@
+architecture.md
+  h_a40223b43c8a58 105,107-116,118-120,130
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "096c0ac3439c35dc2ff3e7ccb7c9b9a86ed000fc",
+  "prompts": {},
+  "humans": {
+    "h_a40223b43c8a58": {
+      "author": "Khushal Bhardwaj <khushalbhardwaj0111@gmail.com>"
+    }
+  }
+}
