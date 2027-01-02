@@ -1,0 +1,173 @@
+{
+  "status": "done",
+  "copies": 10,
+  "characters": 5556500,
+  "source": "https://unpkg.com/three@0.97.0/build/three.min.js",
+  "warmups": 1,
+  "measuredRuns": 3,
+  "statistic": "median of fresh-worker samples",
+  "method": "Each sample is a fresh dedicated worker that times one call after one warm-up call; engine order rotates every round; DOM rendering excluded.",
+  "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+  "times": {
+    "gpu-lexer": 92.7,
+    "Prism.js": 1070.1,
+    "Highlight.js": 1353.7,
+    "Sugar High": 878.7,
+    "Starry Night": 11172.4,
+    "Shiki": 30082.1,
+    "Highlights": 83.4
+  },
+  "samples": {
+    "gpu-lexer": [
+      105.3,
+      92.3,
+      92.7
+    ],
+    "Prism.js": [
+      1087.3,
+      1070.1,
+      1016
+    ],
+    "Highlight.js": [
+      1336.2,
+      1389.3,
+      1353.7
+    ],
+    "Sugar High": [
+      878.7,
+      912.4,
+      878.2
+    ],
+    "Starry Night": [
+      11495.5,
+      11172.4,
+      11084.2
+    ],
+    "Shiki": [
+      30346.3,
+      30082.1,
+      29584.3
+    ],
+    "Highlights": [
+      86.1,
+      83.4,
+      82.3
+    ]
+  },
+  "date": "2027-01-02",
+  "modelRun": "20261202T142052.236Z",
+  "sourceSha256": "3ed7c9316c0724813330f2720111f295827ac22a04da471f167c0fa06b9f28e5",
+  "hardware": {
+    "model": "MacBook Pro",
+    "chip": "Apple M4 Pro",
+    "gpuCores": 20,
+    "memoryGB": 24,
+    "macOS": "26.7.4",
+    "chrome": "159.0.8154.113 (headless)"
+  },
+  "gpuLexerBeforeAfter": {
+    "method": "Same runner, gpu-lexer only, 9 fresh-worker samples per series, three series per build alternating builds, each series in a new headless Chrome with default flags; both workers bundled from the built package.",
+    "before": {
+      "ref": "1c9faae (0.0.7)",
+      "mediansMs": [
+        185.1,
+        180.9,
+        177.5
+      ],
+      "samplesMs": [
+        [
+          179.7,
+          176.6,
+          187.7,
+          193.1,
+          197.9,
+          181,
+          191,
+          185.1,
+          181.2
+        ],
+        [
+          183.2,
+          186,
+          177.7,
+          180.9,
+          181.6,
+          178.8,
+          177.7,
+          180.9,
+          178.1
+        ],
+        [
+          188.2,
+          178.4,
+          177.6,
+          180.7,
+          177.5,
+          176.2,
+          176.5,
+          175.8,
+          175.4
+        ]
+      ]
+    },
+    "after": {
+      "ref": "b6fbc69",
+      "mediansMs": [
+        98.3,
+        98.8,
+        94.1
+      ],
+      "samplesMs": [
+        [
+          136.4,
+          101.8,
+          98.2,
+          94.7,
+          99,
+          98.3,
+          124.8,
+          94.3,
+          94.3
+        ],
+        [
+          106.6,
+          103.5,
+          98.8,
+          97,
+          97.6,
+          101.7,
+          120.3,
+          98.2,
+          96.8
+        ],
+        [
+          104.8,
+          99,
+          96.6,
+          94.7,
+          94.1,
+          91.8,
+          93.3,
+          91.5,
+          93.2
+        ]
+      ]
+    }
+  },
+  "notes": [
+    "gpu-lexer returns span objects; Highlights and Shiki return themed tokens (codeToTokens, github-light); Starry Night returns a HAST tree; Sugar High, Prism.js and Highlight.js return HTML."
+  ],
+  "libraryVersions": {
+    "@pierre/highlights": "0.2.0",
+    "sugar-high": "2.3.1",
+    "prismjs": "1.30.0",
+    "highlight.js": "11.12.0",
+    "@wooorm/starry-night": "3.11.0",
+    "shiki": "4.4.3"
+  },
+  "sizes": {
+    "method": "pnpm --filter @gpu-lexer/benchmark size (minified + Brotli 11)",
+    "gpu-lexer": 25043,
+    "Highlights (all 80 languages)": 98187
+  }
+}

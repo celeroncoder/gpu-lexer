@@ -5,7 +5,7 @@ import type { ReactNode } from 'react'
 import './styles.css'
 
 export const metadata: Metadata = {
-  title: '24.7KB language-agnostic WebGPU syntax highlighter',
+  title: '24.5KB language-agnostic WebGPU syntax highlighter',
   description:
     'An experimental, language-agnostic syntax highlighter powered by WebGPU.',
 }

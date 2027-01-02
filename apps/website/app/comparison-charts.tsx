@@ -8,13 +8,13 @@ type BarDatum = {
 }
 
 const performance: readonly BarDatum[] = [
-  { label: 'Highlights', value: 81.6 },
-  { label: 'gpu-lexer', value: 187, featured: true },
-  { label: 'Sugar High', value: 813.3 },
-  { label: 'Prism.js', value: 1163.5 },
-  { label: 'Highlight.js', value: 1400.1 },
-  { label: 'Starry Night', value: 11339.4 },
-  { label: 'Shiki', value: 30271.9 },
+  { label: 'Highlights', value: 83.4 },
+  { label: 'gpu-lexer', value: 92.7, featured: true },
+  { label: 'Sugar High', value: 878.7 },
+  { label: 'Prism.js', value: 1070.1 },
+  { label: 'Highlight.js', value: 1353.7 },
+  { label: 'Starry Night', value: 11172.4 },
+  { label: 'Shiki', value: 30082.1 },
 ]
 
 const bundleSizes: readonly BarDatum[] = [
@@ -22,7 +22,7 @@ const bundleSizes: readonly BarDatum[] = [
   { label: 'Prism.js (major 6 web languages)', value: 8_848 },
   { label: 'Sugar High (all 29 languages)', value: 9_032 },
   { label: 'Highlight.js (major 6 web languages)', value: 15_261 },
-  { label: 'gpu-lexer (one model)', value: 25_267, featured: true },
+  { label: 'gpu-lexer (one model)', value: 25_043, featured: true },
   { label: 'Highlights (all 80 languages)', value: 98_187 },
   { label: 'Prism.js (all 297 languages)', value: 165_992 },
   { label: 'Starry Night (major 6 web languages)', value: 189_775 },
@@ -47,7 +47,7 @@ export function ComparisonCharts() {
         max={40_000}
         note={
           <>
-            Median of three samples on October 22, 2026. Each sample ran in a
+            Median of three samples on January 2, 2027. Each sample ran in a
             fresh dedicated worker and timed one call after one warm-up call;
             the engine order rotated between rounds. The input was 10
             concatenated copies of{' '}
@@ -59,7 +59,7 @@ export function ComparisonCharts() {
               three.min.js
             </a>{' '}
             (5.56M characters). MacBook Pro, Apple M4 Pro, 20-core GPU, 24GB,
-            macOS 26.7.1, headless Chrome 156. DOM rendering was excluded.
+            macOS 26.7.4, headless Chrome 159. DOM rendering was excluded.
             gpu-lexer returned spans, Highlights and Shiki returned themed
             tokens, Starry Night returned a HAST tree, while Sugar High,
             Prism.js, and Highlight.js returned highlighted HTML. Highlights
@@ -78,7 +78,7 @@ export function ComparisonCharts() {
         note={
           <>
             Minified and Brotli-compressed browser bundles, all measured on
-            October 22, 2026.
+            January 2, 2027.
             Major web includes javascript, typescript, css, html, json,
             and markdown. gpu-lexer uses the same bundle for every language.
             Starry Night totals include its Oniguruma WASM payload. Highlights

@@ -102,4 +102,6 @@ The rewrite also removes a data race. The previous classify pass overwrote tree 
 
 Warm times are medians over 30 fresh workers per build of each worker's median call after two warm-ups, alternating builds, in headless Chrome 158 on an Apple M4 Pro. First calls were 7% to 48% shorter.
 
+On January 2, 2027, the seven-library comparison measured gpu-lexer at 92.7 ms on the 10-copy input in headless Chrome 159 on an Apple M4 Pro. In three alternating series of nine fresh-worker samples per build, the previous runtime took 185.1, 180.9, and 177.5 ms and this one 98.3, 98.8, and 94.1 ms. See [the browser benchmark report](packages/benchmark/reports/browser-performance-2027-01-02.json).
+
 The runtime returns spans to JavaScript, so it necessarily pays one readback synchronization. It does not render text on the GPU. For tiny snippets, a CPU lexer can be faster because dispatch overhead dominates.
